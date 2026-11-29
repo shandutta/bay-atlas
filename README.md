@@ -6,7 +6,7 @@ A self-hosted, touch-friendly map of Bay Area sold-home prices per square foot. 
 
 ## Run locally
 
-Requirements: Python 3.9 or newer. Node.js 18 or newer is needed only for the JavaScript tests. The application has no third-party Python dependencies or frontend build step.
+Use a [currently supported Python release](https://devguide.python.org/versions/), preferably Python 3.14 or newer. The code retains Python 3.9 compatibility, but that obsolete runtime is not recommended for hosting. Node.js 18 or newer is needed only for the JavaScript tests. The application has no third-party Python dependencies or frontend build step.
 
 ```sh
 python3 server.py --port 8788

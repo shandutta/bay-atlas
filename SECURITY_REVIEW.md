@@ -52,6 +52,10 @@ deployment identifiers before release.
 
 ## Remaining limits
 
+Use a maintained Python runtime for hosting; legacy compatibility tests do not
+provide security support for an end-of-life interpreter. See the
+[Python release status](https://devguide.python.org/versions/).
+
 The service and provider quotas are shared by trusted visitors. The connection
 cap does not prevent every denial-of-service pattern. Operating-system updates,
 proxy access policies and provider-account security require separate host and
