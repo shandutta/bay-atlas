@@ -45,6 +45,7 @@ class Factory:
         self.run_id_error = False
         self.status = "SUCCEEDED"
         self.options = []
+        self.items = [sale()]
 
     def __call__(self, token, **options):
         self.options.append(options)
@@ -90,7 +91,7 @@ class Factory:
                     options["reserve_response"](2048)
                     raise TimeoutError()
                 self.request("GET", "/v2/datasets/Data12345/items")
-                return {"items": [sale()], "item_count": 1, "cap_reached": False}
+                return {"items": deepcopy(owner.items), "item_count": len(owner.items), "cap_reached": False}
         return Client()
 
 
@@ -190,6 +191,22 @@ class LedgerTests(unittest.TestCase):
         with self.assertRaisesRegex(subject.AcquisitionError, 'missing or changed'):
             self.execute()
         self.assertEqual(self.factory.requests, before)
+
+    def test_description_is_preserved_only_in_private_hashed_raw_archive(self):
+        description = '<script>untrusted_listing_text()</script> Fractional ownership offered.'
+        self.factory.items[0]["description"] = description
+        result = self.execute()
+        raw_path = self.directory / "target-a-raw.json"
+        raw = json.loads(raw_path.read_text())
+        normalized = json.loads((self.directory / "target-a.json").read_text())
+        self.assertEqual(raw["items"][0]["description"], description)
+        self.assertEqual(raw_path.stat().st_mode & 0o777, 0o600)
+        self.assertEqual(result["raw_sha256"], hashlib.sha256(raw_path.read_bytes()).hexdigest())
+        self.assertEqual(normalized["raw_sha256"], result["raw_sha256"])
+        self.assertEqual(normalized["sales"][0]["price"], 1500000)
+        self.assertNotIn("description", normalized["sales"][0])
+        self.assertNotIn(description, json.dumps(normalized))
+        self.assertEqual(self.factory.starts, 1)
 
     def test_uncertain_start_blocks_all_new_runs(self):
         self.factory.crash_start = True

@@ -136,8 +136,14 @@ reads that same ID and requires the original limits before continuing.
 
 A successful acquisition produces `<target-id>.json` with normalized sales,
 explicit attached-home exclusions, provenance and pagination diagnostics. It
-also retains `<target-id>-raw.json` privately with the original source items,
-bound by SHA-256 in both the output and ledger. Reopening a completed job checks
+also retains `<target-id>-raw.json` privately with the downloaded source fields,
+bound by SHA-256 in both the output and ledger. This is an allowlisted projection,
+not the provider's entire payload. It includes descriptions, sale history and
+property facts for review; descriptions remain untrusted private evidence and
+are omitted from normalized map records. Older downloads omitted descriptions,
+so their absence does not establish that the provider lacked them. Retaining
+this field changes neither actor pricing nor run caps; existing read/transfer
+and response-byte limits still apply. Reopening a completed job checks
 the saved evidence without sending another provider request. Keep these raw
 files out of public version control. The output remains partial even if the
 dataset downloaded fully. Audit new identities,

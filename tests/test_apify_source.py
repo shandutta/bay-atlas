@@ -406,6 +406,21 @@ class ClientTests(unittest.TestCase):
         self.assertEqual(result["items"], [])
         self.assertEqual(len(queue.calls), 3)
 
+    def test_download_retains_description_for_review_without_normalizing_html(self):
+        description = '<img src=x onerror="alert(1)"> Sale includes a separate unit.'
+        item = dict(sale(), description=description)
+        client, queue = self.client(Response(metadata(1)), page([item]), Response(metadata(1)))
+        result = client.dataset(client._run(run()))
+        fields = parse_qs(urlparse(queue.calls[1].full_url).query)["fields"][0].split(",")
+        self.assertIn("description", fields)
+        self.assertNotIn("photos", fields)
+        self.assertEqual(result["items"][0]["description"], description)
+        normalized = source.normalize_records(result["items"], as_of=TODAY)
+        self.assertEqual(len(normalized["sales"]), 1)
+        self.assertNotIn("description", normalized["sales"][0])
+        self.assertNotIn(description, json.dumps(normalized))
+        self.assertEqual([request.method for request in queue.calls], ["GET", "GET", "GET"])
+
     def test_truncated_or_changed_dataset_fails_closed(self):
         for pages in ((Response(metadata(2)), page([sale()], total=1)),
                       (Response(metadata(1)), page([sale()]), Response(metadata(2))),

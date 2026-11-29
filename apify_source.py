@@ -47,7 +47,7 @@ BUDGET_NOTE = ("The provider caps actor-run charges. Dataset reads, transfer and
                "limits do not cap spending by other users of this account.")
 ITEM_FIELDS = ",".join(("zpid", "propertyUrl", "listingStatus", "listingSoldPrice",
     "dateSold", "listingPriceHistory", "lastSoldPrice", "lastSoldDate", "detailsSource",
-    "listingAddress", "coordinates", "homeType", "bedrooms",
+    "description", "listingAddress", "coordinates", "homeType", "bedrooms",
     "livingArea", "resoFacts", "isAttached", "isDetached", "is_attached",
     "is_detached", "hasAttachedProperty", "propertySubType", "propertySubtype", "isValid", "searchInput"))
 _STATES = {"READY", "RUNNING", "SUCCEEDED", "FAILED", "TIMING-OUT", "TIMED-OUT",
