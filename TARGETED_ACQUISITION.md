@@ -136,7 +136,11 @@ reads that same ID and requires the original limits before continuing.
 
 A successful acquisition produces `<target-id>.json` with normalized sales,
 explicit attached-home exclusions, provenance and pagination diagnostics. It
-remains partial even if the dataset downloaded fully. Audit new identities,
+also retains `<target-id>-raw.json` privately with the original source items,
+bound by SHA-256 in both the output and ledger. Reopening a completed job checks
+the saved evidence without sending another provider request. Keep these raw
+files out of public version control. The output remains partial even if the
+dataset downloaded fully. Audit new identities,
 sale-price precision, eligibility, coverage improvement and held-out error
 before merging through the ordinary data pipeline. Keep the original rows and
 exclude attached properties using the normal provenance validation. Rerun the

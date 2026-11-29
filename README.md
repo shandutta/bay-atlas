@@ -58,6 +58,8 @@ python3 scripts/check_public_tree.py
 
 Tests use fake network clients and synthetic properties. They require no provider credentials and do not spend API credits. The public-repository audit reports file names, line numbers, and finding categories without printing matched sensitive values. It is an additional check, not a substitute for reviewing the complete Git diff and history before publication.
 
+See the [security review](SECURITY_REVIEW.md) and [interaction review](INTERACTION_REVIEW.md) for resolved findings, regression coverage, and verification limits.
+
 After a county import, run the local data audit:
 
 ```sh

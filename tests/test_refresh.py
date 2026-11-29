@@ -1,5 +1,6 @@
 """Refresh contract tests. All network access is mocked; no API quota is used."""
 from datetime import date, datetime, timezone
+from email.message import Message
 import io
 import json
 from pathlib import Path
@@ -9,6 +10,8 @@ import time
 import unittest
 from unittest.mock import patch
 from urllib.error import HTTPError, URLError
+from urllib.request import BaseHandler, build_opener
+from urllib.response import addinfourl
 
 import refresh
 
@@ -36,6 +39,44 @@ def search_result(zpid='12345'):
 
 def response(value):
     return io.BytesIO(json.dumps(value).encode())
+
+
+class ProviderRedirectTests(unittest.TestCase):
+    def test_redirects_never_forward_key_and_keep_usage_reservation(self):
+        with tempfile.TemporaryDirectory() as folder:
+            manager = refresh.RefreshManager(Path(folder))
+            manager.run_calls = 0
+            cfg = {'api_key': FAKE_KEY, 'max_calls_per_refresh': 10, 'monthly_call_limit': 20}
+            for index, code in enumerate((301, 302, 303, 307, 308), 1):
+                seen = []
+
+                class FakeTransport(BaseHandler):
+                    handler_order = 100
+
+                    def https_open(self, request):
+                        seen.append(request)
+                        headers = Message()
+                        headers['Location'] = 'https://unrelated.example/redirect-target'
+                        result = addinfourl(io.BytesIO(b'{}'), headers, request.full_url,
+                                            code if len(seen) == 1 else 200)
+                        result.msg = 'Synthetic redirect' if len(seen) == 1 else 'OK'
+                        return result
+
+                    http_open = https_open  # Even a regression cannot reach a real network.
+
+                def opener(handler):
+                    return build_opener(handler, FakeTransport())
+
+                with self.subTest(code=code), patch('refresh.build_opener', side_effect=opener), \
+                        patch('refresh.time.sleep'), self.assertRaises(refresh.ProviderError) as caught:
+                    manager.request(cfg, '/property')
+                self.assertEqual(len(seen), 1)
+                self.assertEqual(seen[0].host, refresh.HOST)
+                self.assertEqual(seen[0].get_header('X-rapidapi-key'), FAKE_KEY)
+                self.assertEqual(len(manager.usage()), index)
+                self.assertEqual(manager.run_calls, index)
+                self.assertNotIn(FAKE_KEY, str(caught.exception))
+                self.assertNotIn('unrelated.example', str(caught.exception))
 
 
 class SaleNormalizationTests(unittest.TestCase):

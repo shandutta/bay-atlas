@@ -8,6 +8,7 @@ from functools import lru_cache
 import gzip
 import importlib
 import json
+import math
 import mimetypes
 import os
 from pathlib import Path
@@ -26,6 +27,9 @@ BASE_DIR = Path(__file__).resolve().parent
 PUBLIC_DIR = BASE_DIR / "public"
 MAX_JSON_BYTES = 16_384
 MAX_IMPORT_BYTES = 5 * 1024 * 1024
+MAX_REQUEST_TARGET_LENGTH = 4096
+MAX_QUERY_FIELDS = 16
+MAX_JSON_DEPTH = 16
 ALLOWED_HOSTS = {"127.0.0.1", "localhost", "::1"}
 ALLOWED_HOSTS.update(host.strip().lower() for host in os.environ.get("HOMES_ALLOWED_HOSTS", "").split(",") if host.strip())
 
@@ -325,13 +329,44 @@ def create_refresh_manager():
 class AtlasServer(ThreadingHTTPServer):
     daemon_threads = True
     allow_reuse_address = True
+    request_queue_size = 32
 
-    def __init__(self, address, *, data_path=None, refresh_manager=None):
+    def __init__(self, address, *, data_path=None, refresh_manager=None, max_workers=32):
+        # Slow uploads and geocoder waits must not create unlimited threads.
+        if type(max_workers) is not int or max_workers < 1:
+            raise ValueError("max_workers must be a positive integer")
+        self._request_slots = threading.BoundedSemaphore(max_workers)
         super().__init__(address, AtlasHandler)
         self.store = DataStore(data_path or BASE_DIR / "data" / "sales.json")
         self.suggestions = AddressSuggestions(self.store.snapshot)
         self.geocoder = Geocoder(BASE_DIR / "data" / "geocode-cache.json", suggestions=self.suggestions)
         self.refresh_manager = refresh_manager or create_refresh_manager()
+
+    def process_request(self, request, client_address):
+        if not self._request_slots.acquire(blocking=False):
+            try:
+                request.settimeout(1)
+                body = b'{"error":"The server is busy. Try again shortly."}'
+                request.sendall(b"HTTP/1.1 503 Service Unavailable\r\n"
+                                b"Content-Type: application/json; charset=utf-8\r\n"
+                                b"Cache-Control: no-store\r\nRetry-After: 1\r\n"
+                                b"Connection: close\r\nContent-Length: " + str(len(body)).encode() + b"\r\n\r\n" + body)
+            except OSError:
+                pass
+            finally:
+                self.shutdown_request(request)
+            return
+        try:
+            super().process_request(request, client_address)
+        except BaseException:
+            self._request_slots.release()
+            raise
+
+    def process_request_thread(self, request, client_address):
+        try:
+            super().process_request_thread(request, client_address)
+        finally:
+            self._request_slots.release()
 
 
 class AtlasHandler(BaseHTTPRequestHandler):
@@ -340,7 +375,8 @@ class AtlasHandler(BaseHTTPRequestHandler):
 
     def log_message(self, format, *args):
         # Do not write searched home addresses/query strings to the access log.
-        path = urlparse(self.path).path
+        path = self.path.split("?", 1)[0]
+        path = "".join(char if 32 <= ord(char) < 127 else "?" for char in path)[:200]
         print(f"{self.log_date_time_string()} {self.command} {path}", flush=True)
 
     def _path(self):
@@ -356,6 +392,81 @@ class AtlasHandler(BaseHTTPRequestHandler):
         self.send_header("Referrer-Policy", "strict-origin-when-cross-origin")
         self.send_header("X-Frame-Options", "SAMEORIGIN")
         self.send_header("Permissions-Policy", "camera=(), microphone=(), geolocation=()")
+        self.send_header("Cross-Origin-Resource-Policy", "same-origin")
+        self.send_header("Content-Security-Policy", (
+            "default-src 'none'; script-src 'self'; connect-src 'self'; "
+            "style-src 'self' 'unsafe-inline'; font-src 'self'; "
+            "img-src 'self' data: blob: https://tile.openstreetmap.org https://*.tile.openstreetmap.org; "
+            "worker-src 'self'; object-src 'none'; base-uri 'none'; "
+            "form-action 'self'; frame-ancestors 'self'"))
+
+    def _query(self):
+        if len(self.path) > MAX_REQUEST_TARGET_LENGTH:
+            raise ValueError("The request address is too long.")
+        if not self.path.startswith("/") or self.path.startswith("//") or "#" in self.path:
+            raise ValueError("Use a local request path.")
+        parsed = urlparse(self.path)
+        query = parse_qs(parsed.query, keep_blank_values=True, max_num_fields=MAX_QUERY_FIELDS)
+        if any(len(values) != 1 for values in query.values()):
+            raise ValueError("Supply each query parameter only once.")
+        return query
+
+    def _same_origin(self, *, required):
+        origins = self.headers.get_all("Origin", [])
+        fetch_sites = self.headers.get_all("Sec-Fetch-Site", [])
+        if len(origins) > 1 or len(fetch_sites) > 1:
+            return False
+        if fetch_sites and fetch_sites[0] not in ("same-origin", "none"):
+            return False
+        if not origins:
+            return not required
+        try:
+            origin = urlparse(origins[0])
+            if (origin.scheme not in ("http", "https") or origin.username is not None
+                    or origin.password is not None or origin.path or origin.params
+                    or origin.query or origin.fragment):
+                return False
+            hosts = {self.headers.get("Host", "").lower()}
+            # Forwarded authority has already passed the host allowlist.
+            if self.client_address[0] in ("127.0.0.1", "::1"):
+                forwarded = self.headers.get("X-Forwarded-Host", "").strip().lower()
+                if forwarded:
+                    hosts.add(forwarded)
+            return origin.netloc.lower() in hosts
+        except ValueError:
+            return False
+
+    @staticmethod
+    def _decode_json(body):
+        def reject_constant(_value):
+            raise ValueError("Request JSON must contain finite numbers.")
+
+        def unique_object(pairs):
+            result = {}
+            for key, value in pairs:
+                if key in result:
+                    raise ValueError("Request JSON must not repeat object keys.")
+                result[key] = value
+            return result
+
+        try:
+            payload = json.loads(body or b"{}", parse_constant=reject_constant, object_pairs_hook=unique_object)
+        except (UnicodeDecodeError, json.JSONDecodeError, RecursionError):
+            raise ValueError("The request must contain valid JSON.") from None
+        pending = [(payload, 0)]
+        while pending:
+            value, depth = pending.pop()
+            if depth > MAX_JSON_DEPTH:
+                raise ValueError("Request JSON is nested too deeply.")
+            if isinstance(value, float) and not math.isfinite(value):
+                raise ValueError("Request JSON must contain finite numbers.")
+            if isinstance(value, dict):
+                pending.extend((item, depth + 1) for item in value.values())
+            elif isinstance(value, list):
+                pending.extend((item, depth + 1) for item in value)
+        if not isinstance(payload, dict):
+            raise ValueError("Expected a JSON object")
+        return payload
 
     def _accepts_gzip(self):
         encodings = {}
@@ -396,20 +507,11 @@ class AtlasHandler(BaseHTTPRequestHandler):
             self.wfile.write(body)
 
     def _check_mutation_origin(self):
-        origin = urlparse(self.headers.get("Origin", ""))
-        hosts = {self.headers.get("Host", "").lower()}
-        # This service binds loopback; an authenticated local reverse proxy may preserve a forwarded host.
-        if self.client_address[0] in ("127.0.0.1", "::1"):
-            forwarded = self.headers.get("X-Forwarded-Host", "").split(",")[0].strip().lower()
-            if forwarded:
-                hosts.add(forwarded)
-        if origin.scheme not in ("http", "https") or origin.netloc.lower() not in hosts:
+        if not self._same_origin(required=True):
             self._json({"error": "Refresh requests must come from this site's own page."}, 403)
             return False
-        if self.headers.get("Sec-Fetch-Site", "same-origin") not in ("same-origin", "none"):
-            self._json({"error": "Cross-site refresh requests are not allowed."}, 403)
-            return False
-        if self.headers.get("Content-Type", "").split(";")[0].strip().lower() != "application/json":
+        if (len(self.headers.get_all("Content-Type", [])) != 1
+                or self.headers.get("Content-Type", "").split(";")[0].strip().lower() != "application/json"):
             self._json({"error": "Expected application/json."}, 415)
             return False
         return True
@@ -420,8 +522,12 @@ class AtlasHandler(BaseHTTPRequestHandler):
             self._json({"error": "Exactly one Host header is required."}, 403)
             return False
         candidates = [self.headers.get("Host", "")]
-        if self.client_address[0] in ("127.0.0.1", "::1") and self.headers.get("X-Forwarded-Host"):
-            candidates.append(self.headers["X-Forwarded-Host"].split(",")[0].strip())
+        forwarded = self.headers.get_all("X-Forwarded-Host", [])
+        if len(forwarded) > 1 or (forwarded and "," in forwarded[0]):
+            self._json({"error": "Use one forwarded hostname."}, 403)
+            return False
+        if self.client_address[0] in ("127.0.0.1", "::1") and forwarded:
+            candidates.append(forwarded[0].strip())
         for candidate in candidates:
             try:
                 parsed = urlparse("//" + candidate)
@@ -442,6 +548,15 @@ class AtlasHandler(BaseHTTPRequestHandler):
     def do_GET(self):
         if not self._check_host():
             return
+        try:
+            query = self._query()
+            path = self._path()
+        except ValueError as exc:
+            self._json({"error": str(exc)}, 400)
+            return
+        if path.startswith("/api/") and not self._same_origin(required=False):
+            self._json({"error": "API requests must come from this site's own page."}, 403)
+            return
         if urlparse(self.path).path == "/homes":
             self.send_response(308)
             self.send_header("Location", "/homes/")
@@ -449,8 +564,6 @@ class AtlasHandler(BaseHTTPRequestHandler):
             self._security_headers()
             self.end_headers()
             return
-        path = self._path()
-        query = parse_qs(urlparse(self.path).query)
         try:
             if path == "/api/health":
                 self._json({"status": "ok", "service": "Bay Atlas"})
@@ -487,7 +600,12 @@ class AtlasHandler(BaseHTTPRequestHandler):
     def do_POST(self):
         if not self._check_host():
             return
-        path = self._path()
+        try:
+            self._query()
+            path = self._path()
+        except ValueError as exc:
+            self._json({"error": str(exc)}, 400)
+            return
         if path not in ("/api/refresh", "/api/provider", "/api/import/redfin"):
             self._json({"error": "Endpoint not found"}, 404)
             return
@@ -504,9 +622,7 @@ class AtlasHandler(BaseHTTPRequestHandler):
             body = self.rfile.read(length)
             if len(body) != length:
                 raise ValueError("The request body was incomplete.")
-            payload = json.loads(body or b"{}")
-            if not isinstance(payload, dict):
-                raise ValueError("Expected a JSON object")
+            payload = self._decode_json(body)
             if path == "/api/import/redfin":
                 if not hasattr(self.server.refresh_manager, "import_redfin"):
                     self._json({"error": "CSV import is not available on this server."}, 503)

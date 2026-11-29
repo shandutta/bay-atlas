@@ -113,7 +113,7 @@ test('an estimate arriving after manual collapse cannot reopen the mobile panel'
   assert.equal(panel.classList.contains('expanded'),false);
   assert.equal(scrolled,false);
 });
-function searchHarness(fetchJson) {
+function searchHarness(fetchJson,dismissKeyboard) {
   const input = new Element(), form = new Element(), list = new Element(), status = new Element(), submit = new Element();
   const timers = new Map(), selected = [], document = {activeElement:input}; let next = 0;
   input.focus = () => { document.activeElement = input; }; input.blur = () => { document.activeElement = null; };
@@ -121,9 +121,9 @@ function searchHarness(fetchJson) {
     esc:value=>String(value).replaceAll('&','&amp;').replaceAll('<','&lt;').replaceAll('>','&gt;').replaceAll('"','&quot;'),
     setTimeout:(callback,delay)=>{timers.set(++next,{callback,delay});return next;},clearTimeout:id=>timers.delete(id)};
   const install = helper('installAddressSearch','addressSearch',context);
-  const controls = install({input,form,list,status,submit,fetchJson,onSelect:(...args)=>selected.push(args)});
+  const controls = install({input,form,list,status,submit,fetchJson,onSelect:(...args)=>selected.push(args),dismissKeyboard});
   const flush = async () => { const jobs=[...timers.values()];timers.clear();for(const job of jobs)await job.callback(); };
-  return {input,form,list,status,submit,timers,selected,controls,flush};
+  return {input,form,list,status,submit,timers,selected,controls,flush,document};
 }
 const result = {lat:37.87,lng:-122.27,display_name:'123 Test Street, Berkeley, CA',source:'Local sale records'};
 test('suggestions wait for six characters and support arrows plus Enter', async () => {
@@ -254,4 +254,14 @@ test('water map selections remain unavailable after assumption changes or data r
   await fetchEstimate(); await fetchEstimate();
   assert.equal(calls,0);assert.equal(aborted,2);assert.equal(element.hidden,false);
   assert.ok(element.html.includes('This point is on mapped water.'));
+});
+
+test('keyboard address selection retains focus while a coarse-pointer selection can dismiss its keyboard', async () => {
+  for (const dismiss of [false,true]) {
+    const ui=searchHarness(async()=>({results:[result]}),()=>dismiss);
+    ui.input.value='123 Test';await ui.input.emit('input');await ui.flush();
+    await ui.input.emit('keydown',{key:'ArrowDown'});await ui.input.emit('keydown',{key:'Enter'});
+    assert.equal(ui.document.activeElement,dismiss ? null : ui.input);
+    assert.equal(ui.list.hidden,true);
+  }
 });

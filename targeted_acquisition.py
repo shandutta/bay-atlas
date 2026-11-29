@@ -316,6 +316,9 @@ def execute_one(manifest, grant, token, directory, target_id, *, client_factory=
                     actual = hashlib.sha256((directory / (target_id + ".json")).read_bytes()).hexdigest()
                     if expected != actual:
                         raise ValueError()
+                    if job.get("raw_sha256") and hashlib.sha256(
+                            (directory / (target_id + "-raw.json")).read_bytes()).hexdigest() != job["raw_sha256"]:
+                        raise ValueError()
                 except (OSError, ValueError, KeyError):
                     raise AcquisitionError("The downloaded output is missing or changed; reconcile without another start.") from None
             return dict(job)
@@ -375,15 +378,24 @@ def execute_one(manifest, grant, token, directory, target_id, *, client_factory=
             return dict(job)
         run = client.wait(job["run_id"])
         downloaded = client.dataset(run, max_results=target["max_results"])
-        normalized = normalize_records(downloaded.pop("items"), as_of=_now().date())
+        # Preserve the exact source evidence for market-sale/type review. The
+        # normalized rows deliberately omit descriptions and full price history;
+        # without this private archive those checks would need another request.
+        items = downloaded.pop("items")
+        raw_path = directory / (target_id + "-raw.json")
+        _save(raw_path, {"run_id": run["id"], "target_id": target_id, "items": items})
+        raw_sha256 = hashlib.sha256(raw_path.read_bytes()).hexdigest()
+        normalized = normalize_records(items, as_of=_now().date())
         output = {"campaign_id": manifest["campaign_id"], "target_id": target_id,
                   "run_id": run["id"], "as_of": _now().date().isoformat(),
+                  "raw_sha256": raw_sha256,
                   **normalized, "download": downloaded, "coverage_complete": False}
         output_path = directory / (target_id + ".json")
         _save(output_path, output)
         job.update(state="downloaded", eligible_count=len(normalized["sales"]),
                    input_count=downloaded["item_count"], cap_reached=downloaded["cap_reached"],
                    output_sha256=hashlib.sha256(output_path.read_bytes()).hexdigest(),
+                   raw_sha256=raw_sha256,
                    actor_charge_usd=run.get("chargedTotalUsd", run.get("usageTotalUsd")),
                    finished_at=_now().isoformat())
         _save(path, state)

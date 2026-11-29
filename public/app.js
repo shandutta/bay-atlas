@@ -7,7 +7,7 @@
   const number = value => countFormat.format(value);
   const esc = value => String(value ?? '').replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
   const shortDate = value => { const d = new Date(`${String(value).slice(0,10)}T12:00:00`); return Number.isNaN(+d) ? 'Date unavailable' : d.toLocaleDateString('en-US',{month:'short',year:'numeric'}); };
-  const state = {sales:[],data:null,selected:null,estimateId:0,estimateController:null,renderId:0,surface:true,surfaceFailed:false,maskFailed:false,showSales:false,refreshTimer:null,providerConfigured:false,importing:false,refreshRunning:false};
+  const state = {sales:[],data:null,selected:null,estimateId:0,estimateController:null,renderId:0,surface:true,surfaceFailed:false,maskFailed:false,showSales:false,refreshTimer:null,providerConfigured:false,providerLoading:false,importing:false,refreshRunning:false,refreshPending:false,refreshUncertain:false};
   const boundsEast = L.latLngBounds([[37.68,-122.39],[37.97,-121.99]]);
   // Nine-county extent, including northern Sonoma/Napa and southern Santa Clara.
   // U.S. Census 2025 county cartographic boundaries, rounded outward.
@@ -52,11 +52,29 @@
   }
   fitRegion(boundsEast);
   async function api(path, options={}) {
-    const response = await fetch(`api/${path}`,{cache:'no-store',...options,headers:{'Accept':'application/json',...(options.body ? {'Content-Type':'application/json'} : {}),...options.headers}});
-    let body;
-    try { body = await response.json(); } catch { throw new Error('The map service returned an unreadable response. Try again shortly.'); }
-    if (!response.ok) throw new Error(body.error || body.message || `Request failed (${response.status}).`);
-    return body;
+    // Bound reads and the refresh acknowledgement. A refresh timeout must use
+    // GET status reconciliation: the server may already have accepted it.
+    // Other mutations have no automatic timeout or retry.
+    const controller = new AbortController(), readOnly = !options.method || options.method === 'GET';
+    const refreshRequest = path === 'refresh' && options.method === 'POST';
+    let timedOut = false;
+    const abort = () => controller.abort();
+    if (options.signal?.aborted) abort();
+    else options.signal?.addEventListener('abort',abort,{once:true});
+    const timer = readOnly || refreshRequest ? setTimeout(() => { timedOut = true; abort(); },readOnly ? 30000 : 60000) : null;
+    try {
+      const response = await fetch(`api/${path}`,{cache:'no-store',...options,signal:controller.signal,headers:{'Accept':'application/json',...(options.body ? {'Content-Type':'application/json'} : {}),...options.headers}});
+      let body;
+      try { body = await response.json(); }
+      catch (error) { if (controller.signal.aborted) throw error; throw new Error('The map service returned an unreadable response. Try again shortly.'); }
+      if (!response.ok) throw new Error(body.error || body.message || `Request failed (${response.status}).`);
+      return body;
+    } catch (error) {
+      if (timedOut) throw new Error(refreshRequest ? 'The refresh response timed out. Its saved server status must be checked before another attempt.' : 'The data service took too long to respond. Check your connection and try again.');
+      throw error;
+    } finally {
+      clearTimeout(timer); options.signal?.removeEventListener('abort',abort);
+    }
   }
   function saleSource(url) {
     try {
@@ -173,10 +191,13 @@
     const meta = {...data,...(data.metadata || {})};
     const hasData = state.sales.length > 0;
     $('status-dot').className = `status-dot ${hasData ? 'ready' : ''}`;
-    $('header-status').textContent = hasData ? `${number(state.sales.length)} recent sold homes` : 'Sales data not loaded';
+    $('header-status').textContent = hasData ? `${number(state.sales.length)} saved sold homes` : 'Sales data not loaded';
     $('record-count').textContent = `${number(state.sales.length)} eligible sold homes · 2-year window`;
     const updated = meta.updated_at || meta.last_updated;
-    $('updated-at').textContent = updated ? `Data updated ${new Date(updated).toLocaleString('en-US',{month:'short',day:'numeric',hour:'numeric',minute:'2-digit'})}` : 'No data refresh completed yet';
+    const updatedDate = new Date(updated), dated = updated && Number.isFinite(+updatedDate);
+    const snapshotDate = dated ? updatedDate.toLocaleDateString('en-US',{month:'short',day:'numeric',year:'numeric'}) : 'date unavailable';
+    const ageDays = dated ? Math.max(0,Math.floor((Date.now() - +updatedDate) / 86400000)) : null;
+    $('updated-at').textContent = dated ? `Snapshot saved ${snapshotDate}${ageDays ? ` · ${number(ageDays)} ${ageDays === 1 ? 'day' : 'days'} ago` : ' · today'}` : 'Snapshot date unavailable';
     const warnings = Array.isArray(meta.warnings) ? meta.warnings.join(' ') : '';
     const gaps = (meta.coverage?.verified_source_gaps || []).filter(g => Number(g.unreachable_count) > 0);
     const gapSummary = gaps.map(g => `${g.county}: the original search omitted ${number(g.unreachable_count)} listings`).join('; ');
@@ -192,7 +213,7 @@
     } else {
       $('data-notice').hidden = !partial && !hasRedfin;
       $('data-notice').textContent = `${partial ? 'Partial sale coverage. ' : ''}${gapSummary ? `${gapSummary}. Later imports may recover some of those sales. ` : ''}${meta.coverage?.refresh_mode === 'automatic_api' ? `${meta.coverage.counties_completed || 0}/9 county searches finished. Finished searches can still have missing records. View source details for known gaps; Update data shows available import options.` : hasRedfin ? 'Use Update data for the Zillow API connection or to import a newer Redfin CSV.' : 'Use Update data to add recent sales or manage the data connection.'}`;
-      showMapNotice(partial ? `Partial snapshot · ${number(state.sales.length)} eligible sales.` : '');
+      showMapNotice(`${partial ? 'Partial snapshot' : 'Saved sales'} · ${snapshotDate}.`);
     }
     const coverage = typeof meta.coverage === 'string' ? meta.coverage : (meta.coverage?.description || meta.coverage?.label || 'Coverage is limited to imported sales.');
     $('source-detail').textContent = `Source: ${typeof meta.source === 'string' ? meta.source : `${sources.join(' and ') || 'Imported'} sold-home records`}. ${coverage} ${number(state.sales.length)} eligible homes loaded. ${gapSummary ? `Original source gaps: ${gapSummary}; later imports may recover some records.` : ''} ${updated ? `Last updated ${new Date(updated).toLocaleString()}.` : 'No successful data refresh yet.'} ${warnings}`;
@@ -216,11 +237,12 @@
       if (state.selected) fetchEstimate();
       return true;
     } catch (error) {
-      $('status-dot').className = 'status-dot error'; $('header-status').textContent = 'Data service unavailable';
-      $('record-count').textContent = 'Could not reach the local data service';
-      $('data-notice').hidden = false; $('data-notice').innerHTML = `<strong>The data service could not be reached.</strong>${esc(error.message)}<br><button type="button" id="retry-data">Try again</button>`;
+      const cached = state.sales.length > 0;
+      $('status-dot').className = 'status-dot error'; $('header-status').textContent = cached ? 'Showing saved sales' : 'Data service unavailable';
+      if (!cached) $('record-count').textContent = 'Could not reach the local data service';
+      $('data-notice').hidden = false; $('data-notice').innerHTML = `<strong>${cached ? 'The latest snapshot could not be loaded.' : 'The data service could not be reached.'}</strong>${cached ? 'The saved map remains visible. Address estimates need the data service. ' : ''}${esc(error.message)}<br><button type="button" id="retry-data">Retry loading sales</button>`;
       $('retry-data').addEventListener('click',loadData);
-      showMapNotice('The data service is unavailable. No new estimate can be shown.');
+      showMapNotice(cached ? 'Showing the last loaded snapshot. The data service is unavailable.' : 'The data service is unavailable. Retry loading sales in the address panel.');
       return false;
     }
   }
@@ -283,20 +305,27 @@
     if (state.selected.mapTap && waterMask?.isWater(state.selected.lat,state.selected.lng)) {
       ++state.estimateId; state.estimateController?.abort(); clearEstimateTooltip();
       $('estimate-section').hidden = false;
+      $('estimate-section').removeAttribute('aria-busy');
       $('estimate-section').innerHTML = '<div class="estimate-empty"><h3>This point is on mapped water.</h3><p>Choose a point on land or search for a street address to estimate a home.</p></div>';
       return;
     }
     const request = ++state.estimateId;
     state.estimateController?.abort(); state.estimateController = new AbortController();
     $('estimate-section').hidden = false;
+    $('estimate-section').setAttribute('aria-busy','true');
     $('estimate-section').innerHTML = '<p class="estimate-note"><span class="spinner"></span> Reading the nearby sales…</p>';
     clearEstimateTooltip();
     try {
       const params = new URLSearchParams({lat:state.selected.lat,lng:state.selected.lng,sqft:$('sqft').value,beds:$('beds').value});
       const data = await api(`estimate?${params}`,{signal:state.estimateController.signal}); if (request !== state.estimateId) return; renderEstimate(data);
-    } catch (error) { if (request === state.estimateId) $('estimate-section').innerHTML = `<div class="estimate-empty"><h3>Estimate unavailable</h3><p>${esc(error.message)}</p></div>`; }
+    } catch (error) {
+      if (request === state.estimateId && error.name !== 'AbortError') {
+        $('estimate-section').innerHTML = `<div class="estimate-empty"><h3>Estimate unavailable</h3><p>${esc(error.message)}</p><button type="button" class="secondary-button retry-estimate" id="retry-estimate">Try estimate again</button></div>`;
+        $('retry-estimate').addEventListener('click',fetchEstimate);
+      }
+    } finally { if (request === state.estimateId) $('estimate-section').removeAttribute('aria-busy'); }
   }
-  function installAddressSearch({input,form,list,status,submit,fetchJson,onSelect}) {
+  function installAddressSearch({input,form,list,status,submit,fetchJson,onSelect,dismissKeyboard = () => false}) {
     let results = [], active = -1, timer = null, controller = null, sequence = 0;
     function close() {
       list.hidden = true; input.setAttribute('aria-expanded','false');
@@ -314,7 +343,9 @@
     }
     function choose(index) {
       const result = results[index]; if (!result) return;
-      cancel(); input.value = result.display_name; input.blur(); status.textContent = '';
+      cancel(); input.value = result.display_name;
+      if (dismissKeyboard()) input.blur(); else input.focus();
+      status.textContent = '';
       const approximate = String(result.precision || '').toLowerCase().startsWith('approximate');
       onSelect(result.lat,result.lng,result.display_name + (approximate ? ' · approximate street location' : ''));
     }
@@ -341,7 +372,7 @@
           }
           if (request !== sequence || input.value.trim() !== query || document.activeElement !== input) return;
           show(data.results || []);
-          status.textContent = data.message || ((data.remote_status === 'unavailable' && !results.length) ? 'Suggestions are temporarily unavailable. You can still search a full address.' : '');
+          status.textContent = data.message || (results.length ? `${results.length} address ${results.length === 1 ? 'suggestion' : 'suggestions'}. Use the arrow keys to choose, or keep typing.` : data.remote_status === 'unavailable' ? 'Suggestions are temporarily unavailable. You can still search a full address.' : '');
         } catch (error) {
           // Explicit full-address search remains available when suggestions fail.
           if (request === sequence && error.name !== 'AbortError') { close(); status.textContent = 'Suggestions are temporarily unavailable. You can still search a full address.'; }
@@ -369,13 +400,13 @@
         if (!rows.length) { status.textContent = data.message || 'No match found. Add a city or ZIP code, or choose a point on the map.'; return; }
         status.textContent = '';
         if (rows.length === 1 && !String(rows[0].precision || '').toLowerCase().startsWith('approximate')) { show(rows); choose(0); }
-        else { show(rows); input.focus(); }
+        else { show(rows); status.textContent = 'Choose the matching address below. Street locations marked approximate are not a verified house location.'; input.focus(); }
       } catch (error) { if (request === sequence) status.textContent = error.message; }
       finally { if (request === sequence) submit.disabled = false; }
     });
     return {cancel,close};
   }
-  const addressSearch = installAddressSearch({input:$('address'),form:$('search-form'),list:$('search-results'),status:$('search-status'),submit:$('search-submit'),fetchJson:api,onSelect:selectLocation});
+  const addressSearch = installAddressSearch({input:$('address'),form:$('search-form'),list:$('search-results'),status:$('search-status'),submit:$('search-submit'),fetchJson:api,onSelect:selectLocation,dismissKeyboard:() => window.matchMedia('(pointer: coarse)').matches});
   map.on('click',event => { addressSearch.cancel(); selectLocation(event.latlng.lat,event.latlng.lng,'Selected map location',false); });
   ['sqft','beds'].forEach(id => $(id).addEventListener('change',() => { scheduleSurface(); if (state.selected) fetchEstimate(); }));
   function setRegion(bayArea) {
@@ -517,12 +548,19 @@
     $('key-optional').textContent = saved ? '(optional to replace)' : '(required)';
     $('provider-key').required = !saved;
     $('provider-pricing').href = apify ? 'https://apify.com/topapi/zillow-scraper/pricing' : 'https://rapidapi.com/bachhungcong/api/zillow-full-data-api/pricing';
-    $('provider-refresh-button').disabled = state.refreshRunning || state.importing || !saved || paused;
-    $('provider-refresh-label').textContent = state.refreshRunning ? 'Refreshing…' : allowance?.state === 'publication_pending' ? 'Publish saved results' : 'Refresh sales';
+    const readiness = saved ? p?.refresh_readiness : null;
+    const unsavedKey = Boolean($('provider-key').value.trim());
+    const refreshBusy = state.refreshRunning || state.refreshPending || state.refreshUncertain;
+    $('provider-refresh-button').disabled = state.providerLoading || refreshBusy || state.importing || !saved || unsavedKey || (readiness ? !readiness.can_refresh : paused);
+    $('import-redfin').disabled = Boolean(refreshBusy || state.importing);
+    $('provider-refresh-label').textContent = state.refreshUncertain ? 'Checking refresh status…' : state.refreshPending ? 'Connecting…' : state.refreshRunning ? 'Refreshing…' : readiness?.action_label || (allowance?.state === 'publication_pending' ? 'Publish saved results' : 'Refresh sales');
+    $('provider-readiness').textContent = unsavedKey ? 'Save the replacement key before refreshing.' : readiness?.message || '';
   }
   $('provider-kind').addEventListener('change',providerControls);
+  $('provider-key').addEventListener('input',providerControls);
   async function openConnection() {
     $('method-dialog').close(); $('connection-dialog').showModal(); $('provider-message').textContent = ''; $('provider-key').value = '';
+    state.providerLoading = true; providerControls(); $('provider-status').textContent = 'Checking connection and available refresh options…';
     try {
       const p = await api('provider'); connectedProvider = p; state.providerConfigured = Boolean(p.configured);
       $('provider-kind').value = p.provider_kind || 'housedata';
@@ -532,8 +570,8 @@
       $('apify-run-count').value = p.apify_max_runs_per_refresh || 1;
       $('apify-free-plan').checked = Boolean(p.apify_free_plan_verified);
       $('provider-status').textContent = `${p.configured ? (p.live_verified ? 'API connection verified.' : 'Provider key saved; live access not yet verified.') : 'No provider key is configured yet.'} ${p.calls_used != null ? `${number(p.calls_used)} calls used in the last 31 days.` : ''} ${p.message || ''}`;
-      providerControls();
-    } catch (error) { $('provider-status').textContent = error.message; }
+      state.providerLoading = false; providerControls();
+    } catch (error) { state.providerLoading = false; connectedProvider = null; providerControls(); $('provider-status').textContent = error.message; }
   }
   $('open-connection').addEventListener('click',openConnection); $('update-data-button').addEventListener('click',openConnection); $('close-connection').addEventListener('click',() => $('connection-dialog').close());
   $('connection-dialog').addEventListener('close',() => { $('provider-key').value = ''; });
@@ -551,7 +589,7 @@
   $('redfin-import-form').addEventListener('submit',async event => {
     event.preventDefault();
     const file = $('redfin-csv').files[0];
-    if (!file || state.importing || state.refreshRunning) return;
+    if (!file || state.importing || state.refreshRunning || state.refreshPending || state.refreshUncertain) return;
     const message = $('redfin-import-message');
     if (!file.name.toLowerCase().endsWith('.csv')) { message.textContent = 'Choose a CSV downloaded from Redfin.'; return; }
     if (!file.size || file.size > 5 * 1024 * 1024) { message.textContent = 'Choose a nonempty CSV no larger than 5 MB.'; return; }
@@ -568,7 +606,13 @@
     } catch (error) { message.textContent = error.message; }
     finally { state.importing = false; $('import-redfin').disabled = state.refreshRunning; $('redfin-csv').disabled = false; providerControls(); }
   });
-  function applyRefresh(info) {
+  function applyRefresh(info, acknowledged = false) {
+    // An older status read cannot acknowledge a newer submission.
+    if (state.refreshPending && !acknowledged) return true;
+    const wasUncertain = state.refreshUncertain;
+    state.refreshPending = false;
+    state.refreshUncertain = false;
+    if (connectedProvider && info.refresh_readiness) connectedProvider.refresh_readiness = info.refresh_readiness;
     const running = info.state === 'running'; state.refreshRunning = running;
     clearTimeout(state.refreshTimer);
     providerControls(); $('import-redfin').disabled = running || state.importing;
@@ -576,7 +620,7 @@
       const p = info.progress, message = `${info.message || 'Fetching Zillow sold records…'}${p?.total ? ` ${p.completed || 0} / ${p.total}` : ''}`;
       showMapNotice(message); $('provider-message').textContent = message;
       state.refreshTimer = setTimeout(checkRefresh,document.hidden ? 30000 : 5000);
-    } else if (info.state === 'error' || info.state === 'partial' || info.state === 'busy') { const message = info.message || 'The data refresh paused. Existing sales have been retained.'; showMapNotice(message); $('provider-message').textContent = message; }
+    } else if (info.state === 'error' || info.state === 'partial' || info.state === 'busy' || wasUncertain) { const message = info.message || info.refresh_readiness?.message || 'No import is currently running. Review the available refresh action below.'; showMapNotice(message); $('provider-message').textContent = message; }
     return running;
   }
   async function reloadProviderStatus() {
@@ -584,8 +628,11 @@
     providerControls();
   }
   async function checkRefresh() {
+    const requestId = state.refreshRequestId || 0;
     try {
-      const result = await api('refresh'), running = applyRefresh(result);
+      const result = await api('refresh');
+      if (requestId !== (state.refreshRequestId || 0)) return;
+      const running = applyRefresh(result);
       if (!running) await reloadProviderStatus();
       if (!running && ['success','partial'].includes(result.state)) {
         await loadData();
@@ -593,22 +640,35 @@
         showMapNotice(message); $('provider-message').textContent = message;
       }
     } catch (error) {
-      providerControls(); showMapNotice(error.message); $('provider-message').textContent = error.message;
+      if (requestId !== (state.refreshRequestId || 0)) return;
+      const message = state.refreshUncertain ? `Refresh status is still unconfirmed. Another attempt stays disabled while the status check retries. ${error.message}` : error.message;
+      providerControls(); showMapNotice(message); $('provider-message').textContent = message;
       // A failed status read must not abandon an import still running on the server.
       // This only retries GET status; it never retries a provider refresh request.
-      if (state.refreshRunning) {
+      if (state.refreshRunning || state.refreshUncertain) {
         clearTimeout(state.refreshTimer);
         state.refreshTimer = setTimeout(checkRefresh,document.hidden ? 30000 : 5000);
       }
     }
   }
   $('provider-refresh-button').addEventListener('click',async () => {
+    if (state.refreshRunning || state.refreshPending || state.refreshUncertain || state.importing) return;
     if (!connectedProvider?.configured || connectedProvider.provider_kind !== $('provider-kind').value || $('provider-key').value.trim()) { $('provider-message').textContent = 'Save the connection before refreshing.'; return; }
-    const publishSaved = connectedProvider.allowance?.state === 'publication_pending';
+    if (connectedProvider.refresh_readiness?.can_refresh === false) { $('provider-message').textContent = connectedProvider.refresh_readiness.message; providerControls(); return; }
+    const publishSaved = connectedProvider.refresh_readiness?.code === 'publication_pending' || connectedProvider.allowance?.state === 'publication_pending';
+    state.refreshRequestId = (state.refreshRequestId || 0) + 1;
+    state.refreshPending = true; providerControls();
     $('provider-refresh-button').disabled = true; $('provider-refresh-label').textContent = publishSaved ? 'Publishing…' : 'Connecting…';
     $('provider-message').textContent = publishSaved ? 'Publishing previously downloaded results…' : 'Connecting to the Zillow provider…';
-    try { const result = await api('refresh',{method:'POST',body:'{}'}); const running = applyRefresh(result); if (!running) await reloadProviderStatus(); if (result.state === 'unconfigured' || result.configured === false) { const message = result.message || 'Connect a Zillow data provider before refreshing.'; showMapNotice(message); $('provider-message').textContent = message; } else if (!running && ['success','partial'].includes(result.state)) { await loadData(); const message = result.message || 'Saved Zillow sales have been loaded.'; showMapNotice(message); $('provider-message').textContent = message; } }
-    catch (error) { providerControls(); showMapNotice(error.message); $('provider-message').textContent = error.message; }
+    try { const result = await api('refresh',{method:'POST',body:'{}'}); const running = applyRefresh(result,true); if (!running) await reloadProviderStatus(); if (result.state === 'unconfigured' || result.configured === false) { const message = result.message || 'Connect a Zillow data provider before refreshing.'; showMapNotice(message); $('provider-message').textContent = message; } else if (!running && ['success','partial'].includes(result.state)) { await loadData(); const message = result.message || 'Saved Zillow sales have been loaded.'; showMapNotice(message); $('provider-message').textContent = message; } }
+    catch (error) {
+      // A lost POST response is ambiguous. Reconcile through read-only status
+      // before enabling another refresh; never automatically repeat the POST.
+      state.refreshPending = false; state.refreshUncertain = true; providerControls();
+      const message = 'The refresh response was interrupted. Checking the saved server status…';
+      showMapNotice(message); $('provider-message').textContent = message;
+      await checkRefresh();
+    }
   });
   document.addEventListener('keydown',event => { if (event.key === 'Escape') addressSearch.cancel(); });
   function installMapResize(map, element) {
@@ -643,7 +703,7 @@
   installMapResize(map,$('map'));
   loadWaterMask();
   loadData();
-  api('refresh').then(applyRefresh).catch(() => {});
+  api('refresh').then(info => { if (!state.refreshRequestId) applyRefresh(info); }).catch(() => {});
   // Reload local data only. New provider requests require the explicit refresh button.
   setInterval(() => { if (!document.hidden) loadData(); },300000);
 })();

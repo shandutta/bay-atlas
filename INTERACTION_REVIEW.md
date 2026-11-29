@@ -1,8 +1,24 @@
 # Interaction review
 
-Status: reviewed again after the interaction changes. All findings below are addressed; no open blockers were found in the reviewed scope. This review covers interaction behavior without requesting palette or typography changes.
+Status: source and interaction regression review refreshed on 2026-11-29. The current pass preserves the existing palette and typography. Browser and physical-device verification of the latest changes remains outstanding because browser access is unavailable in this session.
 
-## Findings
+## Current review
+
+| Priority | Finding | Change |
+| --- | --- | --- |
+| Medium | Address, estimate, and status reads could wait indefinitely after a connection interruption. | Read-only API calls abort after 30 seconds with an actionable error. Refresh acknowledgements have a separate 60-second deadline and reconcile using GET status afterward. Caller cancellation still prevents stale search and estimate responses. POST requests are never retried automatically. |
+| Medium | An interrupted refresh response could re-enable the button even though the server might already be importing. | The control stays disabled during submission and read-only status reconciliation. Old status reads cannot acknowledge a newer submission. Tests verify exactly one POST, followed by GET, and block duplicate refreshes or CSV imports while submission is pending or uncertain. |
+| Medium | A configured provider could appear ready even with an exhausted free allowance or another server-side restriction. | The button and persistent explanation use the server's refresh readiness. Cached publication is labeled separately; replacing a key requires saving before refresh. |
+| Medium | Old snapshots were described as “recent sold homes,” and a failed reload obscured the fact that the previous map was still available. | The header says “saved sold homes.” The map shows the snapshot date and the panel shows its age. Failed reads preserve the cached map and offer a read-only retry. |
+| Medium | Failed estimates had no direct recovery action. | A retry button reruns the estimate using the current location and assumptions. Busy state is exposed to assistive technology and cleared on completion or cancellation. |
+| Low | Small map/header controls and the search submit button were harder to tap than the drawer handle. | Primary controls have a 44px minimum target. Search results and map notices move with the slightly taller controls; the narrow header gets a compact layout. |
+| Low | Search results were not announced, and multiple or approximate geocoding matches did not explain the required next action. | Suggestion counts and explicit-choice guidance appear in the existing live status. Approximate street locations still require a deliberate selection. Desktop address selection retains keyboard focus; coarse-pointer selection dismisses the mobile keyboard. The address field has a distinct keyboard focus outline. |
+
+The current pass runs **51 tests** across frontend interactions, resilience, provider controls, map resizing, and surface movement. It adds twelve regression tests covering request deadlines/cancellation, cached-map failure, snapshot date wording, estimate retry, readiness gating, unsaved keys, interrupted refresh reconciliation, stale status reads during submission, and address-selection focus. `node --check public/app.js` also passes. These are deterministic event/helper tests, not rendered browser or screen-reader tests.
+
+No extra service, provider request, paid refresh, or subscription is needed for these changes. The periodic snapshot reload reads the local server only. New sale acquisition still requires an explicit authorized refresh.
+
+## Earlier findings and evidence
 
 | Original priority | Finding | Resolution and evidence |
 | --- | --- | --- |
@@ -23,7 +39,7 @@ Status: reviewed again after the interaction changes. All findings below are add
 - Native dialogs have accessible names, close controls, Escape behavior, and backdrop dismissal.
 - Map resizing observes real element dimensions, and the shading remains geographically attached during movement.
 
-## Verification and limitations
+## Earlier verification and limitations
 
 The independent reviewer reran all 28 tests across `test_frontend_interactions.js` (18), `test_map_resize.js` (7), and `test_surface_motion.js` (3); all passed. Final code review confirmed the fixes for delayed geocoding, runtime motion preferences, and horizontal gesture clicks. These tests exercise extracted helpers and do not themselves simulate browser layout or native gesture arbitration.
 

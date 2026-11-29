@@ -1,6 +1,7 @@
 """Offline one-time budget, narrow search, interruption and recovery checks."""
 from copy import deepcopy
 from datetime import datetime, timedelta, timezone
+import hashlib
 import json
 from pathlib import Path
 import tempfile
@@ -173,9 +174,22 @@ class LedgerTests(unittest.TestCase):
         saved = json.loads((self.directory / "target-a.json").read_text())
         self.assertFalse(saved["coverage_complete"])
         self.assertEqual(saved["sales"][0]["price"], 1500000)
+        raw = self.directory / 'target-a-raw.json'
+        self.assertEqual(raw.stat().st_mode & 0o777, 0o600)
+        self.assertEqual(saved['raw_sha256'], hashlib.sha256(raw.read_bytes()).hexdigest())
+        self.assertEqual(saved['raw_sha256'], result['raw_sha256'])
+        self.assertEqual(json.loads(raw.read_text())['items'][0], sale())
         self.assertEqual((self.directory / "ledger.json").stat().st_mode & 0o777, 0o600)
         self.assertNotIn(TOKEN, (self.directory / "ledger.json").read_text())
         self.assertEqual(self.state()["jobs"]["target-b"]["state"], "pending")
+
+    def test_changed_raw_evidence_requires_review_without_another_request(self):
+        self.execute()
+        before = list(self.factory.requests)
+        (self.directory / 'target-a-raw.json').write_text('{}')
+        with self.assertRaisesRegex(subject.AcquisitionError, 'missing or changed'):
+            self.execute()
+        self.assertEqual(self.factory.requests, before)
 
     def test_uncertain_start_blocks_all_new_runs(self):
         self.factory.crash_start = True

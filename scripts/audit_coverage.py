@@ -1,10 +1,12 @@
 #!/usr/bin/env python3
 """Offline coverage audit on occupied residential-evidence cells.
 
-This deliberately does not call every empty land cell a data gap. Its denominator
-is cells containing eligible observed sales, so wholly unobserved neighborhoods
-remain unknown. Outputs contain private sale-derived locations; keep them outside
-the public source tree. No network calls, imports, or provider mutations occur.
+This deliberately does not call every empty land cell a data gap. New probes use
+cells containing eligible observed sales; a reference comparison retains every
+original probe even after its cell loses all eligible sales. Wholly unobserved
+neighborhoods remain unknown. Outputs contain private sale-derived locations;
+keep them outside the public source tree. No network calls, imports, or provider
+mutations occur.
 """
 from __future__ import annotations
 
@@ -64,7 +66,9 @@ def summarize(cells):
     assessed = any("target_met" in row for row in cells)
     targets = sum(row.get("target_met", False) for row in cells) if assessed else None
     return {
-        "occupied_cells": len(cells), "eligible_homes": sum(row["homes"] for row in cells),
+        "sampled_locations": len(cells),
+        "occupied_cells": sum(row["homes"] > 0 for row in cells),
+        "eligible_homes": sum(row["homes"] for row in cells),
         "current_status_counts": dict(states), "target_met_cells": targets,
         "target_met_fraction": round(targets / len(cells), 4) if cells and assessed else None,
         "failed_gate_counts": dict(reasons),
@@ -93,15 +97,21 @@ def audit(sales, as_of=None, grid_m=500, assessor=None, estimator=None, referenc
     Excluding each representative home prevents it validating its own coverage.
     Choosing an actual observed location avoids making residential assertions
     about a cell center that happens to fall in water, a park, or farmland.
-    Pass a prior report's cells as reference_cells to freeze the probe locations
-    in overlapping cells before and after data acquisition. New cells still get
-    a new observed-home probe. Store these private outputs outside the repo.
+    Pass a prior report's reference_probe_cells (or cells for the initial report)
+    as reference_cells to freeze locations before and after acquisition or aging.
+    Reference comparisons include
+    probes in cells with no remaining eligible sales; the occupied-cell report
+    stays separate. New cells still get a new observed-home probe. Store these
+    private outputs outside the repo.
     """
     as_of = as_of or today_utc()
     estimator = estimator or estimate
     assessor = assessor or confidence_profile
     cell_key(0, 0, grid_m)  # Validate spacing even when there are no sales.
+    reference_cells = list(reference_cells) if reference_cells is not None else None
     references = {tuple(row["cell"]): row for row in (reference_cells or [])}
+    if len(references) != len(reference_cells or []):
+        raise ValueError("Reference audit must have one probe per cell")
     quarantined = 0
     if isinstance(sales, dict):
         sales, quarantined = exclude_market_quarantine(sales.get("sales", sales.get("rows", [])),
@@ -122,12 +132,15 @@ def audit(sales, as_of=None, grid_m=500, assessor=None, estimator=None, referenc
     # Candidate lookup limits work without changing the estimator's final
     # spherical 3 km inclusion rule. Extra cells cover local grid scale error.
     lookup_span = math.ceil(3.1 / (grid_m / 1000)) + 1
-    for key, homes in sorted(groups.items()):
-        center_lat, center_lng = cell_center(key, grid_m)
-        representative = min(homes, key=lambda row: (
-            ((row["lat"] - center_lat) * KM_PER_LAT_DEGREE) ** 2
-            + ((row["lng"] - center_lng) * X_SCALE) ** 2, row["id"]))
+    for key in sorted(groups.keys() | references.keys()):
+        homes = groups.get(key, [])
         reference = references.get(key)
+        representative = None
+        if not reference:
+            center_lat, center_lng = cell_center(key, grid_m)
+            representative = min(homes, key=lambda row: (
+                ((row["lat"] - center_lat) * KM_PER_LAT_DEGREE) ** 2
+                + ((row["lng"] - center_lng) * X_SCALE) ** 2, row["id"]))
         probe_lat = reference["lat"] if reference else representative["lat"]
         probe_lng = reference["lng"] if reference else representative["lng"]
         probe_id = reference["probe_id"] if reference else representative["id"]
@@ -159,19 +172,22 @@ def audit(sales, as_of=None, grid_m=500, assessor=None, estimator=None, referenc
         if assessor:
             profile.update(assessor(result))
         cells.append(profile)
+    occupied_cells = [row for row in cells if row["homes"] > 0]
     by_city, by_zip = defaultdict(list), defaultdict(list)
-    for row in cells:
+    for row in occupied_cells:
         by_city[row["city"]].append(row)
         by_zip[row["zip"]].append(row)
-    current_keys = {tuple(row["cell"]) for row in cells}
+    current_keys = set(groups)
     reused_cells = [row for row in cells if tuple(row["cell"]) in references]
     comparison = None
     if reference_cells is not None:
         comparison = {
-            "prior_cells": len(references), "retained_cells": len(reused_cells),
+            "denominator": "All original observed-home probes, including cells with no remaining eligible sale",
+            "prior_cells": len(references), "retained_cells": len(current_keys & references.keys()),
+            "reference_probes_evaluated": len(reused_cells),
             "new_cells": len(current_keys - references.keys()),
             "absent_prior_cells": len(references.keys() - current_keys),
-            "before_same_cells": summarize([row for key, row in references.items() if key in current_keys]),
+            "before_same_cells": summarize(list(references.values())),
             "after_same_cells": summarize(reused_cells),
             "new_cell_summary": summarize([row for row in cells if tuple(row["cell"]) not in references]),
         }
@@ -186,10 +202,11 @@ def audit(sales, as_of=None, grid_m=500, assessor=None, estimator=None, referenc
         "default_subject": {"sqft": 2500, "bedrooms": 3},
         "reference_cells_reused": sum(tuple(row["cell"]) in references for row in cells),
         "reference_comparison": comparison,
-        "diagnostics": diagnostics, "summary": summarize(cells),
+        "diagnostics": diagnostics, "summary": summarize(occupied_cells),
         "cities": {city: summarize(rows) for city, rows in sorted(by_city.items())},
         "zips": {postal: summarize(rows) for postal, rows in sorted(by_zip.items())},
-        "cells": cells,
+        "cells": occupied_cells,
+        "reference_probe_cells": reused_cells if reference_cells is not None else None,
     }
 
 
@@ -200,20 +217,27 @@ def main():
     parser.add_argument("--as-of", type=date.fromisoformat, default=today_utc())
     parser.add_argument("--grid-m", type=float, default=500)
     parser.add_argument("--reference-audit", type=Path,
-                        help="Reuse prior probe locations in overlapping cells")
+                        help="Evaluate every prior probe, including cells with no remaining eligible sales")
     args = parser.parse_args()
     payload = args.data.read_bytes()
     document = json.loads(payload)
     reference = json.loads(args.reference_audit.read_text()) if args.reference_audit else None
     if reference and reference["grid_m"] != args.grid_m:
         raise ValueError("Reference audit must use the same grid spacing")
-    report = audit(document,
-                   args.as_of, args.grid_m, reference_cells=reference["cells"] if reference else None)
+    probes = None
+    if reference is not None:
+        probes = reference.get("reference_probe_cells")
+        if probes is None:
+            probes = reference["cells"]
+    report = audit(document, args.as_of, args.grid_m, reference_cells=probes)
     report["input_sha256"] = hashlib.sha256(payload).hexdigest()
     args.output.parent.mkdir(parents=True, exist_ok=True)
     args.output.write_text(json.dumps(report, indent=2) + "\n")
     args.output.chmod(0o600)
-    print(json.dumps(report["summary"]))
+    summary = dict(report["summary"])
+    if report["reference_comparison"] is not None:
+        summary["fixed_reference_probes"] = report["reference_comparison"]["after_same_cells"]
+    print(json.dumps(summary))
 
 
 if __name__ == "__main__":

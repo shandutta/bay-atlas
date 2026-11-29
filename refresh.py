@@ -15,7 +15,7 @@ import threading
 import tempfile
 import time
 from datetime import datetime, timezone, date
-from urllib.request import Request, urlopen
+from urllib.request import HTTPRedirectHandler, Request, build_opener
 from urllib.error import HTTPError, URLError
 from urllib.parse import urlencode
 from model import (canonical_address, merge_sales, prepare_sales, same_property,
@@ -166,6 +166,17 @@ class ProviderError(Exception):
     pass
 
 
+class _NoRedirect(HTTPRedirectHandler):
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        # urllib otherwise forwards X-RapidAPI-Key to a redirected origin.
+        raise ProviderError('The provider unexpectedly redirected the request. It was stopped without forwarding credentials or retrying.')
+
+
+def urlopen(request, *, timeout):
+    """Keep the existing injectable transport while refusing provider redirects."""
+    return build_opener(_NoRedirect()).open(request, timeout=timeout)
+
+
 class ImportBusyError(RuntimeError):
     pass
 
@@ -239,6 +250,67 @@ def public_apify_allowance(cfg, budget, root=None):
     return public
 
 
+def saved_apify_recovery(cfg, root, *, exhausted=False):
+    """Recognize recovery already permitted by run_refresh, without any I/O to Apify.
+
+    Public budget summaries omit run identities. Inspect the validated local
+    checkpoint before enabling an exception to a blocked preflight. This never
+    changes a grant, reservation, counter, or provider request limit.
+    """
+    from apify_refresh import ApifyRefreshError, _load, _money, _paid_allowance, _read_dataset
+    try:
+        grant = _paid_allowance(cfg, check_expiry=False)
+        state = _load(root)
+        saved, generation = state.get('paid_allowance'), state.get('generation')
+        if not generation:
+            return None
+        if grant:
+            if (not saved or saved.get('generation_id') != generation['id']
+                    or grant != {key: value for key, value in saved.items() if key != 'generation_id'}):
+                return None
+        elif saved or cfg.get('apify_free_plan_verified') is not True:
+            return None
+        jobs = generation['jobs']
+        offline = bool(grant and datetime.now(timezone.utc) >= datetime.fromisoformat(grant['expires_at']))
+        if not grant and exhausted:
+            pending = next((job for job in jobs if job['state'] == 'pending'), None)
+            criteria_match = (generation['max_results'] == cfg.get('apify_max_items_per_county', 100000)
+                              and generation.get('include_details', False) == cfg.get('apify_include_details', True))
+            if (pending and criteria_match
+                    and not any(job['state'] in {'starting', 'running', 'needs_review'} for job in jobs)):
+                # The free execution path only publishes offline when it keeps
+                # this generation and cannot afford its first pending county.
+                caps = cfg.get('apify_county_run_caps_usd') or {}
+                if not isinstance(caps, dict):
+                    return None
+                next_cost = (_money(caps.get(pending['county'], cfg.get('apify_max_cost_per_run_usd', .08)), 'actor cap')
+                             + _money(cfg.get('apify_api_buffer_usd', .02), 'API allowance'))
+                reserved = sum(item['micro_usd'] for item in state['reservations'])
+                offline = reserved + next_cost > _money(cfg.get('apify_credit_budget_usd', .10), 'credit allowance')
+        if offline:
+            completed = sorted(job['run_id'] for job in jobs if job['state'] == 'succeeded')
+            if not completed or generation.get('publication_checked_run_ids') == completed:
+                return None
+            last = _read_dataset(Path(root) / 'data' / 'sales.json').get('last_api_refresh') or {}
+            published = last.get('published_run_ids', []) if isinstance(last, dict) else []
+            if (isinstance(last, dict) and last.get('generation') == generation['id']
+                    and isinstance(published, list) and all(isinstance(item, str) for item in published)
+                    and set(completed).issubset(published)):
+                return None
+            # Expiry or an exhausted free allowance keeps publication offline.
+            # Execution still validates all saved settings before publishing.
+            return 'publication_pending'
+        if any(job['state'] in {'starting', 'needs_review'} and not job.get('run_id') for job in jobs):
+            return None  # An unknown start must never become a blind retry.
+        if any(job.get('run_id') and job['state'] in {'starting', 'running', 'needs_review'}
+               and ((job.get('timeout_recovery') or {}).get('phase') == 'intent'
+                    or job.get('requires_run_confirmation')) for job in jobs):
+            return 'reconciliation_pending'
+    except ApifyRefreshError:
+        return None
+    return None
+
+
 class RefreshManager:
     def __init__(self, root):
         self.root = Path(root)
@@ -286,7 +358,7 @@ class RefreshManager:
                 except ApifyRefreshError as error:
                     budget, usage_error = None, str(error)
                 allowance = public_apify_allowance(cfg, budget, self.root)
-                return {key:cfg[key] for key in ('provider_kind','scope','apify_max_cost_per_run_usd',
+                result = {key:cfg[key] for key in ('provider_kind','scope','apify_max_cost_per_run_usd',
                     'apify_credit_budget_usd','apify_max_runs_per_refresh','apify_max_items_per_county',
                     'apify_include_details')} | {
                     'configured':bool(cfg.get('api_key')), 'provider':'Zillow via Apify',
@@ -299,18 +371,85 @@ class RefreshManager:
                     'apify_free_plan_verified':bool(cfg.get('apify_free_plan_verified')),
                     'message':usage_error or ('Uses a bounded one-time allowance installed on this server. It cannot renew or increase from this page.'
                         if allowance['mode'] == 'paid' else 'Uses the approved credit allowance. No subscription or payment method is added by this app.')}
+                result['refresh_readiness'] = self._refresh_readiness(cfg, result)
+                return result
             usage_error = None
             try:
                 calls_used = len(self.usage())
             except ProviderError as error:
                 calls_used, usage_error = None, str(error)
-            return {k:cfg[k] for k in ('scope','max_calls_per_refresh','monthly_call_limit')} | {
+            result = {k:cfg[k] for k in ('scope','max_calls_per_refresh','monthly_call_limit')} | {
                 'configured':bool(cfg.get('api_key')),'provider':PROVIDER,'provider_kind':'housedata',
                 'apify_allowance_mode':'paid' if cfg.get('apify_paid_allowance') is not None else 'free',
                 'calls_used':calls_used,'pricing_url':PRICING_URL,
                 'budget_window':'rolling 31 days','live_verified':bool(self.current.get('live_verified')),
                 'usage_error':usage_error,
                 'message':usage_error or 'API request caps apply only to this app; other uses of the same key share the provider quota.'}
+            result['refresh_readiness'] = self._refresh_readiness(cfg, result)
+            return result
+
+    def _refresh_readiness(self, cfg, provider):
+        """Local preflight only; never contact a provider or change its ledger.
+
+        Execution still revalidates the authorization at every paid boundary.
+        A connected token alone does not mean another purchase is permitted.
+        """
+        def result(code, message, allowed=False, network=False, label='Refresh sales'):
+            return dict(can_refresh=allowed, code=code, message=message,
+                        action_label=label, network_required=network)
+        if self.current.get('state') == 'running':
+            return result('running', 'An update is already running.', label='Updating…')
+        if self.operation_lock.locked():
+            return result('busy', 'A data import is running. Refresh will be available after it finishes.')
+        if not provider['configured']:
+            return result('unconfigured', 'Connect a data provider to download new sales. The saved map remains available.')
+        if provider.get('usage_error'):
+            return result('ledger_error', provider['usage_error'])
+        if cfg['provider_kind'] == 'apify':
+            allowance, budget = provider['allowance'], provider.get('budget') or {}
+            if allowance['mode'] == 'paid':
+                state = allowance['state']
+                if state in {'expired', 'paused', 'exhausted'}:
+                    state = saved_apify_recovery(cfg, self.root) or state
+                if state == 'publication_pending':
+                    return result(state, 'Downloaded sales are ready to publish. This uses no new API requests.',
+                                  allowed=True, label='Publish downloaded sales')
+                if state == 'reconciliation_pending':
+                    return result(state, 'Confirm the saved provider run, then continue within the original allowance. No duplicate start or recovery is sent.',
+                                  allowed=True, network=True, label='Resume saved import')
+                messages = {
+                    'disabled': 'The one-time import is closed. New API downloads are disabled; the saved map is still available.',
+                    'expired': 'The one-time download allowance has expired. The saved map is still available.',
+                    'completed': 'The one-time import is finished. Another API download needs a new approved allowance.',
+                    'exhausted': 'The approved download budget is exhausted. No additional requests will be made.',
+                    'paused': 'An earlier provider request needs reconciliation before refresh can continue.',
+                    'invalid': 'The saved download allowance needs review before refresh can continue.',
+                }
+                if state != 'active':
+                    return result(state, messages.get(state, messages['invalid']))
+            else:
+                if not cfg.get('apify_free_plan_verified'):
+                    return result('unverified', 'Verify the free plan and available credits before downloading new sales.')
+                if budget.get('paused_reason'):
+                    return result('paused', budget['paused_reason'])
+                reserved = round(number(budget.get('reserved_usd')) * 1_000_000)
+                limit = round(number(cfg.get('apify_credit_budget_usd')) * 1_000_000)
+                next_cost = round((number(cfg.get('apify_max_cost_per_run_usd'))
+                                   + number(cfg.get('apify_api_buffer_usd', .02))) * 1_000_000)
+                running = any(job.get('state') == 'running' for job in budget.get('jobs', []))
+                if not running and (next_cost <= 0 or reserved + next_cost > limit):
+                    recovery = saved_apify_recovery(cfg, self.root, exhausted=True)
+                    if recovery == 'publication_pending':
+                        return result(recovery, 'Downloaded sales are ready to publish. This uses no new API requests.',
+                                      allowed=True, label='Publish downloaded sales')
+                    if recovery == 'reconciliation_pending':
+                        return result(recovery, 'Confirm the saved provider run within its existing reservation.',
+                                      allowed=True, network=True, label='Resume saved import')
+                    return result('exhausted', 'The approved free-credit allowance is exhausted. The saved map is still available.')
+        elif provider['calls_used'] >= cfg['monthly_call_limit']:
+            return result('exhausted', 'The local 31-day request limit has been reached. The saved map is still available.')
+        return result('ready', 'Ready to download sales within the saved request and spending limits.',
+                      allowed=True, network=True)
 
     def configure(self, payload):
         with self.lock:
@@ -392,7 +531,8 @@ class RefreshManager:
             result.setdefault('progress', {'completed':0,'total':0})
             result.setdefault('last_success',None)
             return dict(result, configured=cfg['configured'],provider=cfg['provider'],
-                        provider_kind=cfg['provider_kind'],calls_used=cfg.get('calls_used'))
+                        provider_kind=cfg['provider_kind'],calls_used=cfg.get('calls_used'),
+                        refresh_readiness=cfg['refresh_readiness'])
 
     def update(self, **kwargs):
         with self.lock:
@@ -406,21 +546,15 @@ class RefreshManager:
             if self.operation_lock.locked():
                 return dict(self.status(), state='busy', message='A data import is running. Try refresh after it finishes.')
             cfg = self.config()
-            if not cfg.get('api_key'):
-                self.update(state='unconfigured',message='Connect your data provider in Data connection, then refresh. No paid request has been made.')
-                return self.status()
-            try:
-                calls_used = len(self.usage()) if cfg['provider_kind'] != 'apify' else 0
-            except ProviderError as error:
-                self.update(state='error',message=str(error))
-                return self.status()
-            if cfg['provider_kind'] != 'apify' and calls_used >= cfg['monthly_call_limit']:
-                self.update(state='error',message='The local 31-day request limit has been reached. The saved map is intact.')
+            readiness = self.provider_status()['refresh_readiness']
+            if not readiness['can_refresh']:
+                self.update(state='unconfigured' if readiness['code'] == 'unconfigured' else 'error',
+                            message=readiness['message'])
                 return self.status()
             if not self.operation_lock.acquire(blocking=False):
                 return dict(self.status(), state='busy', message='A data import is running. Try refresh after it finishes.')
             try:
-                publishing = cfg['provider_kind'] == 'apify' and self.provider_status().get('allowance', {}).get('state') == 'publication_pending'
+                publishing = readiness['code'] == 'publication_pending'
                 self.update(state='running',provider_kind=cfg['provider_kind'],started_at=now(),
                             message='Publishing downloaded sales…' if publishing else 'Fetching Zillow sold listings…',
                             progress={'completed':0,'total':0 if publishing else cfg['max_calls_per_refresh']})

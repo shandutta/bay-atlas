@@ -64,3 +64,28 @@ button:disabled{cursor:not-allowed}
 .dialog-top{position:sticky;top:-1px;background:var(--paper);z-index:1}
 .dialog-top button{min-width:44px;min-height:44px}
 .legend-heading button{min-width:44px;min-height:44px;margin:-14px -6px}
+
+/* Keep primary interactions easy to hit without changing the color system. */
+.refresh-button,.source-status,.region-switch button,.layer-button,.primary-button,.secondary-button,.connection-link{min-height:44px}
+.search-input-wrap{height:54px}
+.search-input-wrap button{width:44px;height:44px;margin:4px}
+.search-input-wrap input:focus-visible{outline:2px solid var(--teal);outline-offset:-3px;border-radius:4px}
+.search-results{top:78px}
+.retry-estimate{margin-left:0}
+#provider-readiness:empty{display:none}
+@media(pointer:coarse){
+  .text-button,.data-notice button{min-height:44px}
+  .assumptions-grid select{min-height:32px}
+}
+@media(max-width:700px){
+  .search-input-wrap{height:54px}
+  .search-results{top:59px}
+  .map-notice{top:76px}
+  .leaflet-top.leaflet-right{top:72px}
+}
+@media(max-width:360px){
+  .site-header{padding:0 8px;gap:6px}
+  .brand{font-size:19px}
+  .brand-mark{display:none}
+  .source-status{max-width:92px}
+}

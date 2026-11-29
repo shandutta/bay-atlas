@@ -114,3 +114,60 @@ test('status monitoring retries only reads after a network failure and reloads p
   assert.equal(ui.$('provider-refresh-button').disabled,true,'A disabled allowance stays disabled');
   assert.ok(requests.every(call=>!call.options),'Status recovery must never make a POST request');
 });
+
+test('server readiness blocks exhausted free refresh and explains why beside the control', () => {
+  const ui = harness({...paidProvider(),allowance:{mode:'free'},refresh_readiness:{can_refresh:false,code:'budget_exhausted',message:'The saved credit allowance is exhausted.',action_label:'Refresh unavailable',network_required:true}});
+  assert.equal(ui.$('provider-refresh-button').disabled,true);
+  assert.equal(ui.$('provider-refresh-label').textContent,'Refresh unavailable');
+  assert.equal(ui.$('provider-readiness').textContent,'The saved credit allowance is exhausted.');
+  ui.context.connectedProvider.refresh_readiness={can_refresh:true,code:'publication_pending',message:'Publish downloaded records without another provider request.',action_label:'Publish saved results',network_required:false};
+  ui.render();
+  assert.equal(ui.$('provider-refresh-button').disabled,false);
+  assert.equal(ui.$('provider-refresh-label').textContent,'Publish saved results');
+});
+test('an unsaved replacement key disables refresh until saved', () => {
+  const ui=harness(paidProvider());
+  ui.$('provider-key').value='replacement-test-token';ui.render();
+  assert.equal(ui.$('provider-refresh-button').disabled,true);
+  assert.match(ui.$('provider-readiness').textContent,/Save the replacement key/);
+});
+test('an interrupted refresh response is reconciled by GET and cannot trigger a duplicate POST', async () => {
+  const ui=harness(paidProvider()),calls=[];
+  Object.assign(ui.context,{
+    document:{hidden:false},setTimeout:()=>1,clearTimeout(){},showMapNotice(){},loadData:async()=>{},
+    api:async(endpoint,options)=>{calls.push({endpoint,method:options?.method||'GET'});if(options?.method==='POST')throw Error('Lost response');return {state:'running',message:'The original refresh is running.'};}
+  });
+  const start=source.indexOf('  function applyRefresh('),end=source.indexOf("  document.addEventListener('keydown'",start);
+  vm.runInContext(source.slice(start,end),ui.context);
+  await ui.$('provider-refresh-button').events.click();
+  assert.deepEqual(calls,[{endpoint:'refresh',method:'POST'},{endpoint:'refresh',method:'GET'}]);
+  assert.equal(ui.context.state.refreshRunning,true);
+  assert.equal(ui.$('provider-refresh-button').disabled,true);
+  await ui.$('provider-refresh-button').events.click();
+  assert.equal(calls.length,2);
+});
+
+test('pending refresh survives control rerenders and stale status reads without allowing a second submission', async () => {
+  const ui=harness(paidProvider()),calls=[];
+  let resolveRead,resolvePost;
+  Object.assign(ui.context,{
+    document:{hidden:false},setTimeout:()=>1,clearTimeout(){},showMapNotice(){},loadData:async()=>{},
+    api:async(endpoint,options)=>{calls.push({endpoint,method:options?.method||'GET'});return new Promise(resolve=>{if(options?.method==='POST')resolvePost=resolve;else resolveRead=resolve;});}
+  });
+  const start=source.indexOf('  function applyRefresh('),end=source.indexOf("  document.addEventListener('keydown'",start);
+  vm.runInContext(source.slice(start,end),ui.context);
+  const oldRead=vm.runInContext('checkRefresh()',ui.context);
+  const submit=ui.$('provider-refresh-button').events.click();
+  ui.render();
+  assert.equal(ui.$('provider-refresh-button').disabled,true);
+  assert.equal(ui.$('import-redfin').disabled,true);
+  vm.runInContext("applyRefresh({state:'idle'})",ui.context);
+  assert.equal(ui.context.state.refreshPending,true);
+  resolveRead({state:'idle'});await oldRead;
+  assert.equal(ui.context.state.refreshPending,true);
+  await ui.$('provider-refresh-button').events.click();
+  assert.equal(calls.filter(c=>c.method==='POST').length,1);
+  resolvePost({state:'running'});await submit;
+  assert.equal(ui.context.state.refreshPending,false);
+  assert.equal(ui.context.state.refreshRunning,true);
+});

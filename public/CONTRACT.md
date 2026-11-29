@@ -42,9 +42,11 @@ Search results are inserted as text, not trusted HTML. Selecting a suggestion re
 
 `GET /api/provider` returns sanitized connection status and budget controls. `POST /api/provider` accepts supported provider settings and an optional replacement token. The key input uses a password field, is cleared after use or closing, and is not stored in browser storage. Provider credentials must never appear in API responses or frontend assets.
 
+Both status endpoints include `refresh_readiness:{can_refresh,code,message,action_label,network_required}`. Use this preflight result to enable the refresh button and explain any restriction; a saved token is not sufficient authorization. Cached publication may be offered without new API requests, and a known interrupted run may be reconciled within its unchanged allowance. The backend revalidates limits during execution. A lost or timed-out refresh POST is followed by GET status reconciliation, never an automatic second POST.
+
 Apify free-mode controls include verified-free-plan confirmation and local credit/run limits. Paid allowance provisioning is an operator-only private configuration step; the browser cannot create, enlarge, or extend it. The HouseData adapter has per-refresh and rolling 31-day request limits. See [provider operations](../PROVIDERS.md).
 
-All mutations require JSON and a matching same-origin `Origin` header. Host allowlisting is enforced separately. Neither check replaces user authentication for a remote deployment.
+All mutations require JSON and a matching same-origin `Origin` header. API reads reject cross-site Origin or fetch-metadata headers. Host allowlisting is enforced separately. Neither check replaces user authentication for a remote deployment.
 
 ## Assets and external services
 

@@ -1,7 +1,12 @@
 import datetime
 import importlib.util
+import contextlib
+import io
+import json
 from pathlib import Path
+import tempfile
 import unittest
+from unittest.mock import patch
 
 spec = importlib.util.spec_from_file_location(
     "audit_coverage", Path(__file__).resolve().parents[1] / "scripts" / "audit_coverage.py")
@@ -72,6 +77,63 @@ class CoverageAuditTests(unittest.TestCase):
         self.assertEqual(after["cells"][0]["comparables"], 0)
         self.assertEqual(after["reference_comparison"]["after_same_cells"]["evidence_tier_counts"],
                          {"insufficient": 1})
+
+    def test_fixed_comparison_keeps_expired_cells_and_separates_new_cells(self):
+        old = dict(self.sale("1"), sold_date="2024-11-01")
+        before = coverage.audit([old], datetime.date(2026, 10, 31))
+        nearby = self.sale("2", lat=37.806)
+        after = coverage.audit([old, nearby], datetime.date(2026, 11, 29),
+                               reference_cells=before["cells"])
+        comparison = after["reference_comparison"]
+        self.assertEqual(after["summary"]["occupied_cells"], 1)
+        self.assertEqual(comparison["absent_prior_cells"], 1)
+        self.assertEqual(comparison["new_cells"], 1)
+        self.assertEqual(comparison["retained_cells"], 0)
+        self.assertEqual(comparison["reference_probes_evaluated"], 1)
+        self.assertEqual(comparison["before_same_cells"]["sampled_locations"], 1)
+        self.assertEqual(comparison["after_same_cells"]["sampled_locations"], 1)
+        self.assertEqual(comparison["after_same_cells"]["occupied_cells"], 0)
+        self.assertEqual(comparison["new_cell_summary"]["eligible_homes"], 1)
+        probe = after["reference_probe_cells"][0]
+        self.assertEqual(probe["probe_property"], before["cells"][0]["probe_property"])
+        self.assertEqual(probe["lat"], before["cells"][0]["lat"])
+        self.assertEqual(probe["homes"], 0)
+        self.assertEqual(probe["comparables"], 1)  # Reassessed using today's nearby home.
+
+    def test_fixed_comparison_survives_no_eligible_sales(self):
+        old = dict(self.sale("1"), sold_date="2024-11-01")
+        before = coverage.audit([old], datetime.date(2026, 10, 31))
+        after = coverage.audit([old], datetime.date(2026, 11, 29),
+                               reference_cells=before["cells"])
+        self.assertEqual(after["cells"], [])
+        self.assertEqual(after["summary"]["occupied_cells"], 0)
+        fixed = after["reference_comparison"]["after_same_cells"]
+        self.assertEqual(fixed["sampled_locations"], 1)
+        self.assertEqual(fixed["target_met_fraction"], 0)
+        self.assertEqual(fixed["evidence_tier_counts"], {"insufficient": 1})
+
+    def test_reference_rejects_duplicate_cells_instead_of_shrinking_denominator(self):
+        before = coverage.audit([self.sale("1")], datetime.date(2026, 10, 31))
+        with self.assertRaisesRegex(ValueError, "one probe per cell"):
+            coverage.audit([], datetime.date(2026, 11, 29),
+                           reference_cells=before["cells"] * 2)
+
+    def test_cli_chained_reference_keeps_original_empty_probes(self):
+        before = coverage.audit([self.sale("1")], datetime.date(2026, 10, 31))
+        middle = coverage.audit([], datetime.date(2026, 11, 29), reference_cells=before["cells"])
+        self.assertEqual(middle["cells"], [])
+        with tempfile.TemporaryDirectory() as directory:
+            base = Path(directory)
+            (base / "reference.json").write_text(json.dumps(middle))
+            (base / "data.json").write_text("[]")
+            argv = ["audit_coverage.py", "--data", str(base / "data.json"),
+                    "--output", str(base / "output.json"), "--as-of", "2026-11-29",
+                    "--reference-audit", str(base / "reference.json")]
+            with patch("sys.argv", argv), contextlib.redirect_stdout(io.StringIO()):
+                coverage.main()
+            after = json.loads((base / "output.json").read_text())
+        self.assertEqual(after["reference_comparison"]["after_same_cells"]["sampled_locations"], 1)
+        self.assertEqual(after["reference_probe_cells"][0]["probe_id"], "1")
 
 
 if __name__ == "__main__":
