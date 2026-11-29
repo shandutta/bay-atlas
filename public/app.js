@@ -528,27 +528,34 @@
       : p?.apify_allowance_mode === 'paid' ? {mode:'paid',state:'saved'} : null;
     const paid = allowance?.mode === 'paid';
     const paused = paid && !['active','publication_pending'].includes(allowance.state);
+    const readiness = saved ? p?.refresh_readiness : null;
+    const historicalAllowance = paid && (['disabled','completed'].includes(allowance.state)
+      || (!readiness?.can_refresh && ['disabled','completed','expired','exhausted'].includes(readiness?.code || allowance.state)));
     $('apify-paid-settings').hidden = !paid;
     $('apify-free-settings').hidden = paid;
     $('apify-free-plan').required = false;
     for (const id of ['apify-free-plan','apify-run-cap','apify-credit-cap','apify-run-count']) $(id).disabled = paid;
     if (paid) {
       const money = value => `$${Number(value).toFixed(2)}`;
-      const bounds = allowance.total_usd == null ? 'One-time allowance' : `${money(allowance.total_usd)} one-time spending limit`;
-      const usage = allowance.used_usd == null ? '' : ` ${money(allowance.used_usd)} committed or reserved; ${money(allowance.remaining_usd)} remains within that limit.`;
-      const credits = allowance.usage_total_usd == null ? '' : ` Data usage: ${money(allowance.usage_reserved_usd || 0)} reserved of ${money(allowance.usage_total_usd)}.`;
-      const expiry = allowance.expires_at ? ` Expires ${new Date(allowance.expires_at).toLocaleString()}.` : '';
+      const bounds = historicalAllowance
+        ? `Historical one-time allowance${allowance.total_usd == null ? '' : `: ${money(allowance.total_usd)} limit`}`
+        : allowance.total_usd == null ? 'One-time allowance' : `${money(allowance.total_usd)} one-time spending limit`;
+      const usage = allowance.used_usd == null ? '' : historicalAllowance
+        ? ` Recorded commitments or reservations: ${money(allowance.used_usd)}; unused portion of that historical limit: ${money(allowance.remaining_usd)}.`
+        : ` ${money(allowance.used_usd)} committed or reserved; ${money(allowance.remaining_usd)} remains within that limit.`;
+      const credits = allowance.usage_total_usd == null ? '' : ` ${historicalAllowance ? 'Recorded data usage reservations' : 'Data usage'}: ${money(allowance.usage_reserved_usd || 0)}${historicalAllowance ? '' : ' reserved'} of ${money(allowance.usage_total_usd)}.`;
+      const billingNote = historicalAllowance ? ' These allowance records are not the current bill or permission for new spending.' : '';
+      const expiry = allowance.expires_at ? ` ${historicalAllowance ? 'Allowance expiry:' : 'Expires'} ${new Date(allowance.expires_at).toLocaleString()}.` : '';
       const messages = {exhausted:'Refresh paused: the remaining allowance cannot fund the next county.',expired:'Refresh paused: this allowance has expired.',disabled:'Refresh paused: paid refresh is disabled. Saved sales remain available. A new paid import requires a separately approved allowance.',invalid:'Refresh paused: this allowance needs verification on the server.',completed:'The one-time import is finished. A new paid refresh needs a new allowance.',paused:'Refresh paused: the saved provider run needs review.',saved:'Save the Apify connection to view its existing allowance.',publication_pending:'Downloaded results are ready to publish. This uses saved data and makes no new provider request.'};
-      $('apify-allowance-status').textContent = `${bounds}.${usage}${credits}${expiry} ${messages[allowance.state] || ''}`;
+      $('apify-allowance-status').textContent = `${bounds}.${usage}${credits}${billingNote}${expiry} ${messages[allowance.state] || ''}`;
     }
     $('apify-results-note').textContent = apify && p?.provider_kind === 'apify' && p.apify_max_items_per_county
       ? `Each county search is limited to ${number(p.apify_max_items_per_county)} homes. Finished searches may still be partial; they do not establish complete coverage.` : '';
     if (p?.provider_kind !== $('provider-kind').value) $('provider-status').textContent = 'Save this provider connection before refreshing. The previously saved connection is still active.';
-    else if (p) $('provider-status').textContent = `${p.configured ? (p.live_verified ? 'API connection verified.' : 'Provider key saved; live access not yet verified.') : 'No provider key is configured yet.'} ${p.budget ? `${p.budget.counties_completed || 0}/9 county searches finished; $${Number(p.budget.credit_reserved_usd || 0).toFixed(2)} of the credit allowance reserved.` : ''} ${p.calls_used != null ? `${number(p.calls_used)} calls used in the last 31 days.` : ''} ${p.message || ''}`;
+    else if (p) $('provider-status').textContent = `${p.configured ? (p.live_verified ? 'API connection verified.' : 'Provider key saved; live access not yet verified.') : 'No provider key is configured yet.'} ${p.budget ? `${p.budget.counties_completed || 0}/9 county searches finished; ${historicalAllowance ? 'historical credit reservation: ' : ''}$${Number(p.budget.credit_reserved_usd || 0).toFixed(2)}${historicalAllowance ? '.' : ' of the credit allowance reserved.'}` : ''} ${p.calls_used != null ? `${number(p.calls_used)} calls used in the last 31 days.` : ''} ${p.message || ''}`;
     $('key-optional').textContent = saved ? '(optional to replace)' : '(required)';
     $('provider-key').required = !saved;
     $('provider-pricing').href = apify ? 'https://apify.com/topapi/zillow-scraper/pricing' : 'https://rapidapi.com/bachhungcong/api/zillow-full-data-api/pricing';
-    const readiness = saved ? p?.refresh_readiness : null;
     const unsavedKey = Boolean($('provider-key').value.trim());
     const refreshBusy = state.refreshRunning || state.refreshPending || state.refreshUncertain;
     $('provider-refresh-button').disabled = state.providerLoading || refreshBusy || state.importing || !saved || unsavedKey || (readiness ? !readiness.can_refresh : paused);

@@ -37,6 +37,7 @@ test('paid allowance removes free-account assertions and shows one-time limits h
   assert.equal(ui.$('provider-refresh-button').disabled,false);
   assert.match(ui.$('apify-allowance-status').textContent,/\$75\.00 one-time spending limit/);
   assert.match(ui.$('apify-allowance-status').textContent,/committed or reserved/);
+  assert.equal(ui.$('apify-allowance-status').textContent,`$75.00 one-time spending limit. $21.00 committed or reserved; $54.00 remains within that limit. Data usage: $0.00 reserved of $73.00. Expires ${new Date('2030-01-01T00:00:00+00:00').toLocaleString()}. `);
   assert.match(ui.$('apify-results-note').textContent,/limited to 50 homes/);
   assert.match(ui.$('apify-results-note').textContent,/do not establish complete coverage/);
 });
@@ -49,6 +50,33 @@ test('expired exhausted disabled and completed allowances pause refresh without 
     assert.equal(ui.$('apify-free-settings').hidden,true,status);
     assert.match(ui.$('apify-allowance-status').textContent,/paused|finished/,status);
   }
+});
+test('closed allowances label reservations as historical rather than a bill or spending availability', () => {
+  for (const status of ['disabled','completed','expired','exhausted']) {
+    const provider = {...paidProvider(status),budget:{counties_completed:9,credit_reserved_usd:32},
+      refresh_readiness:{can_refresh:false,code:status,message:'Saved sales remain available.'}};
+    provider.allowance.usage_reserved_usd=32;
+    const ui=harness(provider),copy=ui.$('apify-allowance-status').textContent;
+    assert.match(copy,/Historical one-time allowance: \$75\.00 limit/,status);
+    assert.match(copy,/Recorded commitments or reservations: \$21\.00; unused portion of that historical limit: \$54\.00/,status);
+    assert.match(copy,/Recorded data usage reservations: \$32\.00 of \$73\.00/,status);
+    assert.match(copy,/not the current bill or permission for new spending/,status);
+    assert.doesNotMatch(copy,/remains within that limit|Expires /,status);
+    assert.match(ui.$('provider-status').textContent,/9\/9 county searches finished; historical credit reservation: \$32\.00\./,status);
+    assert.equal(ui.$('provider-refresh-button').disabled,true,status);
+  }
+});
+test('closed readiness updates historical copy even before the full provider status reloads', () => {
+  const ui=harness({...paidProvider(),refresh_readiness:{can_refresh:false,code:'disabled'}});
+  assert.match(ui.$('apify-allowance-status').textContent,/Historical one-time allowance/);
+  assert.equal(ui.$('provider-refresh-button').disabled,true);
+});
+test('a resumable saved import retains its existing allowance copy and action', () => {
+  const ui=harness({...paidProvider('expired'),refresh_readiness:{can_refresh:true,code:'reconciliation_pending',action_label:'Resume saved import'}});
+  assert.doesNotMatch(ui.$('apify-allowance-status').textContent,/Historical/);
+  assert.match(ui.$('apify-allowance-status').textContent,/\$75\.00 one-time spending limit/);
+  assert.equal(ui.$('provider-refresh-button').disabled,false);
+  assert.equal(ui.$('provider-refresh-label').textContent,'Resume saved import');
 });
 test('free accounts retain their editable credit controls', () => {
   const ui = harness({...paidProvider(),allowance:{mode:'free'}});

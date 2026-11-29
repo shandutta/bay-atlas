@@ -1,6 +1,6 @@
 # Interaction review
 
-Status: source and interaction regression review refreshed on 2026-11-29. The current pass preserves the existing palette and typography. Browser and physical-device verification of the latest changes remains outstanding because browser access is unavailable in this session.
+Status: source and interaction regression review refreshed on 2026-11-29. The current pass preserves the existing palette and typography. A native Chrome walkthrough subsequently verified the desktop layout and a 400px responsive viewport. Physical-device and screen-reader verification remain outstanding.
 
 ## Current review
 
@@ -14,9 +14,31 @@ Status: source and interaction regression review refreshed on 2026-11-29. The cu
 | Low | Small map/header controls and the search submit button were harder to tap than the drawer handle. | Primary controls have a 44px minimum target. Search results and map notices move with the slightly taller controls; the narrow header gets a compact layout. |
 | Low | Search results were not announced, and multiple or approximate geocoding matches did not explain the required next action. | Suggestion counts and explicit-choice guidance appear in the existing live status. Approximate street locations still require a deliberate selection. Desktop address selection retains keyboard focus; coarse-pointer selection dismisses the mobile keyboard. The address field has a distinct keyboard focus outline. |
 
-The current pass runs **51 tests** across frontend interactions, resilience, provider controls, map resizing, and surface movement. It adds twelve regression tests covering request deadlines/cancellation, cached-map failure, snapshot date wording, estimate retry, readiness gating, unsaved keys, interrupted refresh reconciliation, stale status reads during submission, and address-selection focus. `node --check public/app.js` also passes. These are deterministic event/helper tests, not rendered browser or screen-reader tests.
+The current pass runs **54 tests** across frontend interactions, resilience, provider controls, map resizing, and surface movement. It adds fifteen regression tests covering request deadlines/cancellation, cached-map failure, snapshot date wording, estimate retry, readiness gating, unsaved keys, interrupted refresh reconciliation, stale status reads during submission, address-selection focus, and historical allowance wording. `node --check public/app.js` also passes. These are deterministic event/helper tests, not rendered browser or screen-reader tests.
 
 No extra service, provider request, paid refresh, or subscription is needed for these changes. The periodic snapshot reload reads the local server only. New sale acquisition still requires an explicit authorized refresh.
+
+### Current rendered verification
+
+The dedicated browser connection was unavailable for this chat, but native
+macOS accessibility control of Chrome worked. The walkthrough confirmed:
+
+- The map and shoreline mask rendered with the published sale count.
+- A partial address produced a local suggestion; Down and Enter selected it,
+  showed an estimate and retained desktop keyboard focus.
+- Changing bedrooms recomputed the estimate; dragging moved the map with its
+  shading aligned at the end of the gesture.
+- The data dialog opened, showed refresh disabled, and Escape restored focus
+  to its opening button.
+- At a 400px responsive width, a downward handle drag collapsed the drawer
+  from about 298px to 64px; tapping restored the prior height.
+
+The only console error observed was a missing site icon. A relative SVG icon
+was added so subpath deployments do not request the host's root favicon.
+The budget wording also now distinguishes a closed import's historical
+reservations from a current bill or permission to spend again.
+These observations do not verify physical iPhone pinch behavior, mobile
+keyboard resizing, screen readers, or every frame during a drag.
 
 ## Earlier findings and evidence
 

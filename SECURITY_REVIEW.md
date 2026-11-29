@@ -59,4 +59,6 @@ provide security support for an end-of-life interpreter. See the
 The service and provider quotas are shared by trusted visitors. The connection
 cap does not prevent every denial-of-service pattern. Operating-system updates,
 proxy access policies and provider-account security require separate host and
-account checks. Browser/device testing of this revision remains outstanding.
+account checks. A native Chrome walkthrough verified desktop controls and a
+400px responsive drawer. Physical-device and screen-reader testing remain
+outstanding.
