@@ -18,7 +18,7 @@ The frontend requests same-origin APIs. A clean checkout serves an empty state; 
 }
 ```
 
-The frontend also accepts `rows` or legacy `properties` arrays, but the HTTP service avoids duplicating records on the wire. Rows are revalidated against the current UTC date, including the two-calendar-year limit. Internal snapshot aliases may differ from the serialized response. The model includes `as_of`, `oldest_sale_date`, and time-bucket metadata; the worker uses each supplied row's `time_weight` for consistency with the backend.
+The frontend also accepts `rows` or legacy `properties` arrays, but the HTTP service avoids duplicating records on the wire. The map response projects each sale to its display and model fields; per-sale import filenames, hashes, timestamps and detailed evidence remain in the server's internal snapshot and saved records. Projection changes no coordinates, price, date or weight. Rows are revalidated against the current UTC date, including the two-calendar-year limit. Internal snapshot aliases may differ from the serialized response. The model includes `as_of`, `oldest_sale_date`, and time-bucket metadata; the worker uses each supplied row's `time_weight` for consistency with the backend.
 
 `GET /api/estimate?lat=...&lng=...&sqft=2500&beds=3` returns `estimate_ppsf`, `estimated_price`, `range_ppsf:{low,high}`, `status`, `comparable_count`, `effective_sample_count`, `radius_km`, and `comparables`. Individual comparables include the components of their model weight. Insufficient support produces a null estimate with an explanatory status, never a fabricated value. Errors use JSON `{ "error": "..." }` with a corresponding HTTP status.
 

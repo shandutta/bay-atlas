@@ -30,6 +30,12 @@ MAX_IMPORT_BYTES = 5 * 1024 * 1024
 MAX_REQUEST_TARGET_LENGTH = 4096
 MAX_QUERY_FIELDS = 16
 MAX_JSON_DEPTH = 16
+# Keep the map response small without stripping evidence from the internal
+# snapshot used for estimates, address lookup, imports and offline review.
+MAP_SALE_FIELDS = (
+    "id", "source_id", "source", "address", "city", "lat", "lng", "price", "sqft", "beds",
+    "sold_date", "home_type", "price_per_sqft", "age_days", "time_weight", "source_url",
+)
 ALLOWED_HOSTS = {"127.0.0.1", "localhost", "::1"}
 ALLOWED_HOSTS.update(host.strip().lower() for host in os.environ.get("HOMES_ALLOWED_HOSTS", "").split(",") if host.strip())
 
@@ -105,13 +111,16 @@ class DataStore:
     def serialized(self, *, gzip_ok=False) -> tuple[bytes, bool]:
         """Reuse wire bytes until the dataset or UTC eligibility date changes.
 
-        The API's compatibility ``rows`` alias is deliberately omitted. Only
-        one snapshot is cached, so refreshing cannot accumulate old datasets.
+        The API's compatibility ``rows`` alias and unused per-sale audit
+        metadata are omitted. Only one snapshot is cached, so refreshing cannot
+        accumulate old datasets. Projection never mutates the internal rows.
         """
         payload = self.snapshot()
         with self.lock:
             if payload is not self._encoded_payload:
                 public = {key: value for key, value in payload.items() if key != "rows"}
+                public["sales"] = [{key: row[key] for key in MAP_SALE_FIELDS if key in row}
+                                   for row in payload["sales"]]
                 self._encoded = {False: json.dumps(public, ensure_ascii=False, allow_nan=False,
                                                   separators=(",", ":")).encode("utf-8")}
                 self._encoded_payload = payload

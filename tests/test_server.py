@@ -5,7 +5,7 @@ from pathlib import Path
 import tempfile
 import threading
 import unittest
-from datetime import date
+from datetime import date, timedelta
 from unittest.mock import patch
 
 from server import AtlasServer, DataStore
@@ -298,6 +298,51 @@ class HTTPTests(unittest.TestCase):
             next_day, _ = store.serialized()
             self.assertEqual(json.loads(next_day)["metadata"]["as_of"], "2026-01-02")
             self.assertNotEqual(changed, next_day)
+
+    def test_map_payload_preserves_model_inputs_without_sending_import_evidence(self):
+        from model import estimate
+        as_of = date(2026, 11, 29)
+        path = Path(self.temp.name) / "synthetic-map-projection.json"
+        records = [{
+            "id": str(10000 + index), "source_id": str(10000 + index),
+            "address": str(100 + index) + " Example Road, Oakland, CA", "city": "Oakland",
+            "source_url": "https://www.zillow.com/homedetails/" + str(10000 + index) + "_zpid/",
+            "lat": 37.8 + index * .001, "lng": -122.25 + index * .001,
+            "price": 1500000 + index * 50000, "sqft": 2500, "beds": 3,
+            "sold_date": (as_of - timedelta(days=age)).isoformat(), "home_type": "singleFamily",
+            "date_evidence": "synthetic-private-date-evidence",
+            "price_evidence": "synthetic-private-price-evidence",
+            "detachment_evidence": "synthetic-private-detachment-evidence",
+            "imported_at": "2026-11-29T12:00:00Z", "export_filename": "synthetic-private-export.json",
+            "export_sha256": "a" * 64,
+        } for index, age in enumerate((5, 45, 120, 240, 500))]
+        path.write_text(json.dumps({"sales": records}))
+        original_file = path.read_bytes()
+        store = DataStore(path)
+        with patch("server.today_utc", return_value=as_of):
+            internal = store.snapshot()
+            before = estimate(internal["sales"], 37.8, -122.25, as_of=as_of, prepared=True)
+            encoded, _ = store.serialized()
+            payload = json.loads(encoded)
+            self.assertEqual(len(payload["sales"]), 5)
+            self.assertEqual(len({row["time_weight"] for row in payload["sales"]}), 5)
+            for internal_row, wire_row in zip(internal["sales"], payload["sales"]):
+                for key in ("id", "source_id", "source_url", "address", "city", "lat", "lng",
+                            "price", "sqft", "beds", "sold_date", "home_type", "time_weight"):
+                    self.assertEqual(wire_row[key], internal_row[key])
+                for private_field in ("date_evidence", "price_evidence", "detachment_evidence",
+                                      "imported_at", "export_filename", "export_sha256"):
+                    self.assertIn(private_field, internal_row)
+                    self.assertNotIn(private_field, wire_row)
+            self.assertIs(store.snapshot(), internal)
+            self.assertEqual(estimate(internal["sales"], 37.8, -122.25, as_of=as_of, prepared=True), before)
+            projected_estimate = estimate(payload["sales"], 37.8, -122.25, as_of=as_of, prepared=True)
+            for key in ("estimate_ppsf", "estimated_price", "range_ppsf", "effective_sample_count", "comparable_count"):
+                self.assertEqual(projected_estimate[key], before[key])
+            self.assertNotIn(b"synthetic-private", encoded)
+            self.assertEqual(path.read_bytes(), original_file)
+            with patch("server.json.dumps", side_effect=AssertionError("reuse the projected response")):
+                self.assertIs(store.serialized()[0], encoded)
 
 
 if __name__ == "__main__":
