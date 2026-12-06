@@ -126,9 +126,10 @@ function searchHarness(fetchJson,dismissKeyboard) {
   return {input,form,list,status,submit,timers,selected,controls,flush,document};
 }
 const result = {lat:37.87,lng:-122.27,display_name:'123 Test Street, Berkeley, CA',source:'Local sale records'};
-test('suggestions wait for six characters and support arrows plus Enter', async () => {
+test('suggestions allow short street names and support arrows plus Enter', async () => {
   const calls = [], ui = searchHarness(async url => {calls.push(url);return {results:[result]};});
-  ui.input.value='123 T';await ui.input.emit('input');assert.equal(ui.timers.size,0);
+  ui.input.value='12';await ui.input.emit('input');assert.equal(ui.timers.size,0);
+  ui.input.value='A St';await ui.input.emit('input');assert.equal([...ui.timers.values()][0].delay,650);
   ui.input.value='123 Te';await ui.input.emit('input');assert.equal([...ui.timers.values()][0].delay,650);
   await ui.flush();assert.equal(calls[0],'suggest?q=123%20Te');assert.equal(ui.input.attrs['aria-expanded'],'true');
   await ui.input.emit('keydown',{key:'ArrowDown'});assert.equal(ui.input.attrs['aria-activedescendant'],'address-option-0');
@@ -206,7 +207,7 @@ test('retired estimate tooltip is hidden immediately while Leaflet waits for its
 test('canceling an in-flight address request removes the false loading message', async () => {
   let finish; const ui=searchHarness(()=>new Promise(resolve=>{finish=resolve;}));
   ui.input.value='123 Test Street'; const pending=ui.form.emit('submit');
-  assert.equal(ui.status.textContent,'Finding that address…');
+  assert.equal(ui.status.textContent,'Finding that location…');
   await ui.input.emit('keydown',{key:'Escape'});
   assert.equal(ui.status.textContent,'');
   finish({results:[result]}); await pending;
@@ -218,6 +219,27 @@ test('submitted street-level matches require a deliberate choice and retain thei
   assert.equal(ui.selected.length,0); assert.equal(ui.list.hidden,false);
   await ui.list.buttons[0].emit('click');
   assert.ok(ui.selected[0][2].endsWith('approximate street location'));
+});
+test('a submitted street name with one match opens a street estimate', async () => {
+  const street = {lat:37.87,lng:-122.27,display_name:'Example Avenue, Berkeley, CA',result_type:'street',precision:'Approximate street location'};
+  const ui = searchHarness(async () => ({query_type:'street',results:[street]}));
+  ui.input.value = 'Example Ave';
+  await ui.form.emit('submit');
+  assert.deepEqual(ui.selected,[[street.lat,street.lng,`${street.display_name} · approximate street location`]]);
+  assert.equal(ui.list.hidden,true);
+});
+test('streets with the same name require a choice, including by keyboard', async () => {
+  const street = {lat:37.87,lng:-122.27,display_name:'Example Avenue, Berkeley, CA',result_type:'street',precision:'Approximate street location'};
+  const other = {...street,lat:38.29,lng:-122.28,display_name:'Example Avenue, Napa, CA'};
+  const ui = searchHarness(async () => ({query_type:'street',results:[street,other]}));
+  ui.input.value = 'Example Ave';
+  await ui.form.emit('submit');
+  assert.equal(ui.selected.length,0);
+  assert.equal(ui.status.textContent,'Choose the street you meant.');
+  await ui.input.emit('keydown',{key:'ArrowDown'});
+  await ui.input.emit('keydown',{key:'ArrowDown'});
+  await ui.input.emit('keydown',{key:'Enter'});
+  assert.equal(ui.selected[0][2],`${other.display_name} · approximate street location`);
 });
 test('no-match responses display the actionable provider message', async () => {
   const ui=searchHarness(async()=>({results:[],message:'Add the city to narrow this street.'}));

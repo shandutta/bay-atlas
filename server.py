@@ -21,7 +21,8 @@ from urllib.request import Request, urlopen
 
 from model import BAY_BOUNDS, estimate, exclude_market_quarantine, finite_number, in_bay_area, model_description, prepare_sales, source_provider, today_utc
 from refresh import ImportBusyError, atomic_json
-from address_suggest import AddressSuggestions, MAX_QUERY_LENGTH, REQUEST_TIMEOUT, REQUEST_INTERVAL, precise_address_matches
+from address_suggest import (AddressSuggestions, MIN_QUERY_LENGTH, MAX_QUERY_LENGTH, REQUEST_TIMEOUT,
+                             REQUEST_INTERVAL, is_street_query, precise_address_matches, street_matches)
 
 BASE_DIR = Path(__file__).resolve().parent
 PUBLIC_DIR = BASE_DIR / "public"
@@ -207,7 +208,7 @@ class DataStore:
 
 
 class Geocoder:
-    """Submitted addresses reuse precise suggestions before Census; no batch lookup."""
+    """Street locations use suggestions; numbered addresses also support Census."""
     MAX_CACHE_ENTRIES = 512
     def __init__(self, cache_path: Path, *, suggestions=None):
         self.cache_path = cache_path
@@ -224,12 +225,24 @@ class Geocoder:
 
     def search(self, query: str) -> dict:
         if not isinstance(query, str) or len(query) > 250 or any(ord(char) < 32 or ord(char) == 127 for char in query):
-            raise ValueError("Enter a full street address with city and state or ZIP code")
+            raise ValueError("Enter a street name or a full street address, optionally with a city or ZIP code")
         query = " ".join(query.split())
-        if not 5 <= len(query) <= 250:
-            raise ValueError("Enter a full street address with city and state or ZIP code")
-        if not any(char.isdigit() for char in query):
-            raise ValueError("Enter a house number and street, with city and state or ZIP code")
+        if not MIN_QUERY_LENGTH <= len(query) <= 250 or not any(char.isalpha() for char in query):
+            raise ValueError("Enter a street name or a full street address, optionally with a city or ZIP code")
+        if is_street_query(query):
+            if len(query) > MAX_QUERY_LENGTH:
+                raise ValueError("Street names must be 120 characters or fewer")
+            if self.suggestions is None:
+                raise RuntimeError("Street search is temporarily unavailable. Try again shortly or tap a location on the map.")
+            # Street mode bypasses Census and its persisted house-address cache,
+            # including numeric street names and queries with a trailing ZIP.
+            suggested = self.suggestions.search(query, wait_timeout=REQUEST_TIMEOUT + REQUEST_INTERVAL,
+                                                street_only=True, exact_street=True)
+            rows = street_matches(query, suggested['results'])
+            if not rows and suggested['remote_status'] in {'unavailable', 'busy'}:
+                raise RuntimeError("Street search is temporarily unavailable. Try again shortly or tap a location on the map.")
+            providers = ' + '.join(dict.fromkeys(row['source'] for row in rows)) or suggested.get('provider', 'Photon / OpenStreetMap')
+            return self._response(rows, cached=suggested['cached'], provider=providers, query_type='street')
         key = query.casefold()
         # Do not queue an unbounded number of stale address searches behind a
         # slow provider. The client can retry and the map remains responsive.
@@ -249,7 +262,7 @@ class Geocoder:
             except (ValueError, TypeError, OverflowError):
                 pass
             suggestion_status = 'not_needed'
-            if self.suggestions is not None and 6 <= len(query) <= MAX_QUERY_LENGTH:
+            if self.suggestions is not None and MIN_QUERY_LENGTH <= len(query) <= MAX_QUERY_LENGTH:
                 # Reuse the autocomplete result, including a request already in
                 # flight when Enter was pressed. Only verified numbered street
                 # matches can resolve a home; approximate street points cannot.
@@ -310,10 +323,12 @@ class Geocoder:
             self.lock.release()
 
     @staticmethod
-    def _response(results, *, cached, provider="U.S. Census Geocoder"):
+    def _response(results, *, cached, provider="U.S. Census Geocoder", query_type="address"):
         return {"results": results, "cached": cached, "provider": provider,
-                "status": "matched" if results else "no_match",
-                "message": "" if results else "No matching Bay Area street address was found. Add a city or ZIP code, or tap the location on the map."}
+                "status": "matched" if results else "no_match", "query_type": query_type,
+                "message": "" if results else
+                ("No matching Bay Area street was found. Add a city or ZIP code, or tap the location on the map." if query_type == "street" else
+                 "No matching Bay Area street address was found. Add a city or ZIP code, or tap the location on the map.")}
 
 
 class UnconfiguredRefresh:

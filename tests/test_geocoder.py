@@ -34,6 +34,56 @@ class GeocoderTests(unittest.TestCase):
                      'street_address': '100 Example Street', 'address_level': True,
                      'source': 'Photon / OpenStreetMap', 'precision': 'Mapped street address'}, **changes)
 
+    def street(self, **changes):
+        return dict({'lat': 37.89, 'lng': -122.28, 'display_name': 'Example Avenue, Berkeley, CA 94707',
+                     'street_name': 'Example Avenue', 'city': 'Berkeley', 'postcode': '94707',
+                     'street_address': '', 'address_level': False, 'result_type': 'street',
+                     'location_basis': 'mapped_street', 'source': 'Photon / OpenStreetMap',
+                     'precision': 'Approximate street location'}, **changes)
+
+    def test_submit_street_without_house_number_returns_explicit_street_location(self):
+        self.suggestions([self.street()])
+        with patch('server.urlopen', side_effect=AssertionError('Census needs a numbered address')):
+            result = self.service.search('example ave')
+        self.assertEqual(result['query_type'], 'street')
+        self.assertEqual(result['status'], 'matched')
+        self.assertFalse(result['results'][0]['address_level'])
+        self.assertEqual(result['results'][0]['result_type'], 'street')
+        self.assertTrue(self.service.suggestions.search.call_args.kwargs['exact_street'])
+        self.assertFalse(self.path.exists())
+
+    def test_street_query_ignores_numbered_address_disk_cache(self):
+        self.service.cache['3rd ave'] = {'saved_at': 1000, 'results': [self.precise()]}
+        self.suggestions([self.street(street_name='3rd Avenue', display_name='3rd Avenue, Berkeley, CA 94707')])
+        with patch('server.time.time', return_value=1001), patch('server.urlopen', side_effect=AssertionError('no Census')):
+            result = self.service.search('3rd Ave')
+        self.assertEqual(result['query_type'], 'street')
+        self.assertEqual(result['results'][0]['street_name'], '3rd Avenue')
+
+    def test_street_submit_keeps_city_choices_and_rejects_wrong_or_incomplete_street(self):
+        self.suggestions([self.street(), self.street(city='Albany', display_name='Example Avenue, Albany, CA 94707')])
+        with patch('server.urlopen', side_effect=AssertionError('no Census')):
+            self.assertEqual(len(self.service.search('Example Ave')['results']), 2)
+            self.assertEqual(len(self.service.search('Example Ave Berkeley')['results']), 1)
+            self.assertEqual(self.service.search('Example')['results'], [])
+            self.assertEqual(self.service.search('Example Ave Napa')['results'], [])
+
+    def test_street_outage_and_no_match_are_distinct_and_never_call_census(self):
+        with patch('server.urlopen', side_effect=AssertionError('no Census')):
+            self.suggestions([])
+            self.assertEqual(self.service.search('Example Ave')['status'], 'no_match')
+            for status in ('busy', 'unavailable'):
+                self.suggestions([], remote_status=status)
+                with self.assertRaisesRegex(RuntimeError, 'temporarily unavailable'):
+                    self.service.search('Example Ave')
+            self.suggestions([self.street(location_basis='nearby_sale', source='Local sale records')], remote_status='unavailable')
+            self.assertEqual(self.service.search('Example Ave')['provider'], 'Local sale records')
+
+    def test_street_submit_rejects_an_unexpected_house_or_out_of_bounds_row(self):
+        self.suggestions([self.precise(), self.street(lat=40.7, lng=-73.9)])
+        with patch('server.urlopen', side_effect=AssertionError('no Census')):
+            self.assertEqual(self.service.search('Example Ave')['results'], [])
+
     def test_submit_reuses_precise_suggestion_without_city_or_census(self):
         self.suggestions([self.precise()], cached=True)
         # A prior Census miss must not hide a successful autocomplete result.
@@ -158,6 +208,6 @@ class GeocoderTests(unittest.TestCase):
 
     def test_invalid_queries_never_call_provider(self):
         with patch('server.urlopen', side_effect=AssertionError('invalid input must stay local')):
-            for query in (None, '100 Example\nStreet', '100 Example\x7fStreet', 'abc', 'x' * 251):
+            for query in (None, '100 Example\nStreet', '100 Example\x7fStreet', 'ab', '123456', 'x' * 251):
                 with self.subTest(query=query), self.assertRaises(ValueError):
                     self.service.search(query)

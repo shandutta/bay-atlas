@@ -22,6 +22,12 @@ def feature(**changes):
     return dict(value, **changes)
 
 
+def street_feature(name='Example Avenue', city='Berkeley', postcode='94707', lat=37.89, lng=-122.28):
+    return {'type': 'Feature', 'geometry': {'type': 'Point', 'coordinates': [lng, lat]},
+            'properties': {'countrycode': 'US', 'state': 'California', 'type': 'street',
+                           'osm_key': 'highway', 'name': name, 'city': city, 'postcode': postcode}}
+
+
 class Clock:
     def __init__(self):
         self.at, self.sleeps = 100.0, []
@@ -76,7 +82,7 @@ class SuggestionsTests(unittest.TestCase):
         self.assertEqual(timeout, 8)
 
     def test_invalid_queries_never_send_network_requests(self):
-        for query in ['', 'abcde', 'x' * 121, '123 Main\nOakland', '123 Main\x00', None, '------']:
+        for query in ['', 'ab', 'x' * 121, '123 Main\nOakland', '123 Main\x00', None, '------']:
             with self.subTest(query=query):
                 with self.assertRaises(ValueError):
                     self.service.search(query)
@@ -191,11 +197,117 @@ class SuggestionsTests(unittest.TestCase):
         item = feature()
         del item['properties']['housenumber']
         item['properties']['name'] = 'Synthetic Civic Plaza'
+        item['properties']['type'] = 'street'
         self.payload = {'features': [item]}
         result = self.service.search('Synthetic Civic')
         self.assertIn('Approximate street', result['results'][0]['precision'])
         self.assertFalse(result['results'][0]['address_level'])
         self.assertEqual(result['results'][0]['street_address'], '')
+
+    def test_street_name_without_house_number_requests_street_layer_and_city_choices(self):
+        self.payload = {'features': [street_feature(), street_feature(city='Albany', postcode='94706')]}
+        result = self.service.search('example ave')
+        params = parse_qs(urlparse(self.calls[0][0].full_url).query)
+        self.assertEqual(params['layer'], ['street'])
+        self.assertEqual(params['limit'], ['15'])
+        self.assertEqual(result['query_type'], 'street')
+        self.assertEqual([r['city'] for r in result['results']], ['Berkeley', 'Albany'])
+        for row in result['results']:
+            self.assertEqual(row['result_type'], 'street')
+            self.assertFalse(row['address_level'])
+            self.assertEqual(row['precision'], 'Approximate street location')
+            self.assertTrue(row['display_name'].startswith('Example Avenue,'))
+
+    def test_street_segments_dedupe_after_zip_filter_and_before_display_limit(self):
+        self.payload = {'features': [street_feature(),
+            *[street_feature(city='Vallejo', postcode='94590') for _ in range(3)],
+            *[street_feature(city='Napa', postcode='94558') for _ in range(3)],
+            street_feature(city='El Verano', postcode='95433'),
+            street_feature(city='Albany', postcode='94707'),
+            street_feature(city='Albany', postcode='94710', lat=37.9)]}
+        rows = self.service.search('Example Ave', exact_street=True)['results']
+        self.assertEqual(len(rows), 5)
+        self.assertEqual(rows[0]['city'], 'Berkeley')
+        self.assertIn('Albany', [r['city'] for r in rows])
+        rows = self.service.search('Example Ave, Albany 94710', exact_street=True)['results']
+        self.assertEqual(len(rows), 1)
+        self.assertEqual(rows[0]['postcode'], '94710')
+        self.assertEqual(rows[0]['lat'], 37.9)
+
+    def test_full_city_qualifier_with_or_without_comma_and_suffix_alias(self):
+        self.payload = {'features': [street_feature(), street_feature(city='Albany')]}
+        for query in ('Example Avenue Berkeley', 'Example Av, Berkeley', 'Example Ave Berkeley California'):
+            with self.subTest(query=query):
+                rows = self.service.search(query, exact_street=True)['results']
+                self.assertEqual([r['city'] for r in rows], ['Berkeley'])
+        self.payload = {'features': [street_feature(city='South San Francisco')]}
+        self.assertFalse(self.service.search('Example Ave, San Francisco', exact_street=True)['results'])
+
+    def test_street_mode_rejects_house_poi_and_out_of_bounds_features(self):
+        poi = street_feature()
+        poi['properties'].update(type='house', street='Example Avenue', name='Synthetic Shop', osm_key='shop')
+        self.payload = {'features': [feature(), poi, street_feature(lat=40.7, lng=-73.9)]}
+        self.assertEqual(self.service.search('Example Ave')['results'], [])
+
+    def test_street_cache_cannot_reuse_old_mixed_layer_house_results(self):
+        self.service._cache['example ave'] = {'at': self.clock.at, 'results': [
+            {'display_name': '100 Example Avenue, Berkeley, CA', 'address_level': True}]}
+        self.payload = {'features': [street_feature()]}
+        rows = self.service.search('Example Ave')['results']
+        self.assertEqual(len(self.calls), 1)
+        self.assertEqual(rows[0]['result_type'], 'street')
+        self.assertIn('street:example ave', self.service._cache)
+
+    def test_local_street_fallback_uses_observed_point_and_removes_house_number(self):
+        points = [(37.87, -122.27), (37.88, -122.28), (37.90, -122.29)]
+        self.sales = [{'address': f'{100 + n * 100} Example Avenue, Berkeley, CA 94707',
+                       'lat': lat, 'lng': lng} for n, (lat, lng) in enumerate(points)]
+        self.fail = True
+        result = self.service.search('Example Ave Berkeley 94707', exact_street=True)
+        rows = result['results']
+        self.assertEqual(result['message'], '')
+        self.assertEqual(len(rows), 1)
+        row = rows[0]
+        self.assertEqual((row['lat'], row['lng']), points[1])
+        self.assertEqual(row['display_name'], 'Example Avenue, Berkeley, CA 94707')
+        self.assertEqual(row['location_basis'], 'nearby_sale')
+        self.assertEqual(row['precision'], 'Approximate street location from nearby sale')
+        self.assertEqual(row['local_sale_count'], 3)
+        self.assertFalse(row['address_level'])
+        self.assertEqual(row['street_address'], '')
+
+    def test_street_suggestion_messages_distinguish_no_match_and_outage(self):
+        self.payload = {'features': []}
+        self.assertEqual(self.service.search('Example Ave')['message'],
+                         'No matching street suggestions. Add a city or ZIP code.')
+        self.fail = True
+        self.assertEqual(self.service.search('Other Example Ave')['message'],
+                         'Street suggestions are temporarily unavailable.')
+
+    def test_mapped_street_wins_over_local_fallback_and_preserves_provider_city_order(self):
+        self.sales = [{'address': f'{100 + n} Example Avenue, Albany, CA 94706', 'lat': 37.9, 'lng': -122.3}
+                      for n in range(12)]
+        self.payload = {'features': [street_feature(), street_feature(city='Albany', postcode='94706', lat=37.91)]}
+        rows = self.service.search('Example Ave', exact_street=True)['results']
+        self.assertEqual([row['city'] for row in rows], ['Berkeley', 'Albany'])
+        self.assertEqual(rows[1]['lat'], 37.91)
+        self.assertEqual(rows[1]['location_basis'], 'mapped_street')
+
+    def test_numeric_street_modes_and_short_name(self):
+        for query in ('3rd Ave', 'N 3rd Ave', 'Highway 1', 'Example Ave 94707'):
+            self.assertTrue(subject.is_street_query(query), query)
+        for query in ('100 3rd Ave', '100A Example St', '100-102 Example St'):
+            self.assertFalse(subject.is_street_query(query), query)
+        self.payload = {'features': [street_feature(name='A Street')]}
+        self.assertEqual(self.service.search('A St', exact_street=True)['results'][0]['street_name'], 'A Street')
+
+    def test_submission_requires_complete_street_but_predictions_allow_prefix(self):
+        self.payload = {'features': [street_feature(name='Example Avenue Extension'), street_feature()]}
+        rows = self.service.search('Example Ave')['results']
+        self.assertEqual(rows[0]['street_name'], 'Example Avenue')
+        rows = self.service.search('Example Ave', exact_street=True)['results']
+        self.assertEqual([r['street_name'] for r in rows], ['Example Avenue'])
+        self.assertFalse(self.service.search('Example', exact_street=True)['results'])
 
     def test_malformed_outside_and_nonfinite_results_are_rejected(self):
         outside = feature(geometry={'type': 'Point', 'coordinates': [-73.9, 40.7]})
@@ -223,7 +335,7 @@ class SuggestionsHTTPTests(unittest.TestCase):
             thread.start()
             try:
                 for path, expected in [('/homes/api/suggest?q=1%20Synthetic%20Civic', 200),
-                                       ('/api/suggest?q=Oak', 400)]:
+                                       ('/api/suggest?q=Oa', 400)]:
                     connection = http.client.HTTPConnection('127.0.0.1', server.server_port, timeout=3)
                     connection.request('GET', path)
                     response = connection.getresponse()

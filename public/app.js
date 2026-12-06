@@ -327,6 +327,8 @@
   }
   function installAddressSearch({input,form,list,status,submit,fetchJson,onSelect,dismissKeyboard = () => false}) {
     let results = [], active = -1, timer = null, controller = null, sequence = 0;
+    const isApproximate = result => String(result.precision || '').toLowerCase().startsWith('approximate');
+    const precisionLabel = result => result.result_type === 'street' || isApproximate(result) ? 'approximate street location' : '';
     function close() {
       list.hidden = true; input.setAttribute('aria-expanded','false');
       input.removeAttribute('aria-activedescendant'); active = -1;
@@ -346,21 +348,24 @@
       cancel(); input.value = result.display_name;
       if (dismissKeyboard()) input.blur(); else input.focus();
       status.textContent = '';
-      const approximate = String(result.precision || '').toLowerCase().startsWith('approximate');
-      onSelect(result.lat,result.lng,result.display_name + (approximate ? ' · approximate street location' : ''));
+      const precision = precisionLabel(result);
+      onSelect(result.lat,result.lng,result.display_name + (precision ? ` · ${precision}` : ''));
     }
     function show(rows) {
       results = rows.filter(r => r && Number.isFinite(Number(r.lat)) && Number.isFinite(Number(r.lng)) && typeof r.display_name === 'string').slice(0,5);
       close();
       if (!results.length) return;
-      list.innerHTML = results.map((r,i) => `<button type="button" role="option" aria-selected="false" tabindex="-1" id="address-option-${i}" data-result="${i}"><span>${esc(r.display_name)}</span>${r.source ? `<small>${esc(r.source)}${String(r.precision || '').toLowerCase().startsWith('approximate') ? ' · approximate street location' : ''}</small>` : ''}</button>`).join('');
+      list.innerHTML = results.map((r,i) => {
+        const detail = [r.source,precisionLabel(r)].filter(Boolean).join(' · ');
+        return `<button type="button" role="option" aria-selected="false" tabindex="-1" id="address-option-${i}" data-result="${i}"><span>${esc(r.display_name)}</span>${detail ? `<small>${esc(detail)}</small>` : ''}</button>`;
+      }).join('');
       list.querySelectorAll('[role=option]').forEach((button,i) => button.addEventListener('click',() => choose(i)));
       list.hidden = false; input.setAttribute('aria-expanded','true');
     }
     input.addEventListener('input',() => {
       cancel(); status.textContent = '';
       const query = input.value.trim(), request = sequence;
-      if (query.length < 6) return;
+      if (query.length < 3) return;
       timer = setTimeout(async () => {
         controller = new AbortController(); input.setAttribute('aria-busy','true');
         try {
@@ -372,10 +377,9 @@
           }
           if (request !== sequence || input.value.trim() !== query || document.activeElement !== input) return;
           show(data.results || []);
-          status.textContent = data.message || (results.length ? `${results.length} address ${results.length === 1 ? 'suggestion' : 'suggestions'}. Use the arrow keys to choose, or keep typing.` : data.remote_status === 'unavailable' ? 'Suggestions are temporarily unavailable. You can still search a full address.' : '');
+          status.textContent = data.message || (results.length ? `${results.length} ${results.length === 1 ? 'suggestion' : 'suggestions'}. Use the arrow keys to choose, or keep typing.` : data.remote_status === 'unavailable' ? 'Suggestions are temporarily unavailable. Press Search to try again.' : '');
         } catch (error) {
-          // Explicit full-address search remains available when suggestions fail.
-          if (request === sequence && error.name !== 'AbortError') { close(); status.textContent = 'Suggestions are temporarily unavailable. You can still search a full address.'; }
+          if (request === sequence && error.name !== 'AbortError') { close(); status.textContent = 'Suggestions are temporarily unavailable. Press Search to try again.'; }
         } finally { if (request === sequence) input.removeAttribute('aria-busy'); }
       },650);
     });
@@ -392,15 +396,18 @@
       event.preventDefault(); const query = input.value.trim(); if (!query) return;
       cancel(); const request = sequence;
       controller = new AbortController();
-      submit.disabled = true; status.textContent = 'Finding that address…';
+      submit.disabled = true; status.textContent = 'Finding that location…';
       try {
         const data = await fetchJson(`geocode?q=${encodeURIComponent(query)}`,{signal:controller.signal});
         if (request !== sequence || input.value.trim() !== query) return;
         const rows = data.results || (data.lat ? [data] : []);
         if (!rows.length) { status.textContent = data.message || 'No match found. Add a city or ZIP code, or choose a point on the map.'; return; }
-        status.textContent = '';
-        if (rows.length === 1 && !String(rows[0].precision || '').toLowerCase().startsWith('approximate')) { show(rows); choose(0); }
-        else { show(rows); status.textContent = 'Choose the matching address below. Street locations marked approximate are not a verified house location.'; input.focus(); }
+        show(rows);
+        if (results.length === 1 && (results[0].result_type === 'street' || !isApproximate(results[0]))) choose(0);
+        else if (results.length) {
+          status.textContent = data.query_type === 'street' ? 'Choose the street you meant.' : 'Choose the matching location below.';
+          input.focus();
+        } else status.textContent = 'No match found. Add a city or ZIP code, or choose a point on the map.';
       } catch (error) { if (request === sequence) status.textContent = error.message; }
       finally { if (request === sequence) submit.disabled = false; }
     });

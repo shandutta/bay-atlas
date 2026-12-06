@@ -132,7 +132,7 @@ class HTTPTests(unittest.TestCase):
         self.assertEqual(status, 200)
         status, _ = self.request("GET", "/api/estimate?lat=nan&lng=-122.25")
         self.assertEqual(status, 400)
-        status, _ = self.request("GET", "/api/geocode?q=Oakland")
+        status, _ = self.request("GET", "/api/geocode?q=Oa")
         self.assertEqual(status, 400)
 
     def test_traversal_cannot_expose_backend_or_provider_files(self):
